@@ -82,48 +82,52 @@
             <div class="seg" role="tablist" aria-label="Linux distribution packages">
               <button class="seg-btn" type="button" role="tab" id="tab-d-arch" aria-controls="panel-d-arch" aria-selected="true" tabindex="0">Arch Linux</button>
               <button class="seg-btn" type="button" role="tab" id="tab-d-fedora" aria-controls="panel-d-fedora" aria-selected="false" tabindex="-1">Fedora</button>
-              <button class="seg-btn" type="button" role="tab" id="tab-d-ubuntu" aria-controls="panel-d-ubuntu" aria-selected="false" tabindex="-1">Ubuntu / Debian</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-d-ubuntu" aria-controls="panel-d-ubuntu" aria-selected="false" tabindex="-1">Ubuntu / Pop!_OS / Mint / Xubuntu</button>
               <button class="seg-btn" type="button" role="tab" id="tab-d-immutable" aria-controls="panel-d-immutable" aria-selected="false" tabindex="-1">SteamOS / Bazzite</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-d-nixos" aria-controls="panel-d-nixos" aria-selected="false" tabindex="-1">NixOS</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-d-void" aria-controls="panel-d-void" aria-selected="false" tabindex="-1">Void Linux</button>
             </div>
 
             <div role="tabpanel" id="panel-d-arch" aria-labelledby="tab-d-arch">
               <div class="cmd-block">
                 <div class="cmd-header">
-                  <span class="cmd-label">Arch Linux baseline packages (Intel Arc example; swap intel-media-driver for nvidia-utils or mesa on NVIDIA/AMD)</span>
+                  <span class="cmd-label">Arch Linux baseline packages (Intel Arc example; swap intel-media-driver/vulkan-intel for mesa/vulkan-radeon on AMD or nvidia-utils on NVIDIA)</span>
                   <button class="copy-btn" type="button" data-copy-target="cmd-d-arch">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                     <span data-copy-label>Copy</span>
                   </button>
                 </div>
-                <pre><code id="cmd-d-arch">sudo pacman -S --needed libva libva-utils intel-media-driver \
-  pipewire-pulse android-tools ffmpeg</code></pre>
+                <pre><code id="cmd-d-arch">sudo pacman -S --needed libva libva-utils vulkan-icd-loader \
+  intel-media-driver vulkan-intel pipewire-pulse android-tools \
+  android-udev fuse3 ffmpeg</code></pre>
               </div>
             </div>
 
             <div role="tabpanel" id="panel-d-fedora" aria-labelledby="tab-d-fedora" hidden>
               <div class="cmd-block">
                 <div class="cmd-header">
-                  <span class="cmd-label">Fedora baseline packages</span>
+                  <span class="cmd-label">Fedora baseline packages (for AMD/Intel VA-API H.264/HEVC, also install RPM Fusion mesa-va-drivers-freeworld or intel-media-driver)</span>
                   <button class="copy-btn" type="button" data-copy-target="cmd-d-fedora">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                     <span data-copy-label>Copy</span>
                   </button>
                 </div>
-                <pre><code id="cmd-d-fedora">sudo dnf install libva libva-utils pipewire-pulseaudio android-tools</code></pre>
+                <pre><code id="cmd-d-fedora">sudo dnf install libva libva-utils vulkan-loader pipewire-pulseaudio android-tools fuse3</code></pre>
               </div>
             </div>
 
             <div role="tabpanel" id="panel-d-ubuntu" aria-labelledby="tab-d-ubuntu" hidden>
               <div class="cmd-block">
                 <div class="cmd-header">
-                  <span class="cmd-label">Ubuntu / Debian baseline packages</span>
+                  <span class="cmd-label">Ubuntu / Debian / Pop!_OS / Linux Mint / Xubuntu (libva-drm2 is required; add intel-media-va-driver or mesa-va-drivers for Intel/AMD)</span>
                   <button class="copy-btn" type="button" data-copy-target="cmd-d-ubuntu">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                     <span data-copy-label>Copy</span>
                   </button>
                 </div>
                 <pre><code id="cmd-d-ubuntu">sudo apt update
-sudo apt install libva2 vainfo pipewire-pulse adb ffmpeg</code></pre>
+sudo apt install libva2 libva-drm2 libvulkan1 vainfo pipewire-pulse \
+  adb android-sdk-platform-tools-common fuse3 ffmpeg</code></pre>
               </div>
             </div>
 
@@ -137,10 +141,59 @@ sudo apt install libva2 vainfo pipewire-pulse adb ffmpeg</code></pre>
                   </button>
                 </div>
                 <pre><code id="cmd-d-immutable"># Vulkan, libva, and PipeWire ship with the base image.
-# Use the AppImage with --appimage-extract-and-run if FUSE3 is unavailable:
+# Use --appimage-extract-and-run if FUSE3 is unavailable:
 chmod +x SnailXR_Server-*-x86_64.AppImage
 ./SnailXR_Server-*-x86_64.AppImage</code></pre>
               </div>
+            </div>
+
+            <div role="tabpanel" id="panel-d-nixos" aria-labelledby="tab-d-nixos" hidden>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">NixOS: enable graphics + PipeWire and use the flake module (do not use the FHS tarball)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-d-nixos">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-d-nixos"># Required in configuration.nix (Intel/AMD/NVIDIA graphics + PipeWire Pulse):
+hardware.graphics.enable = true;
+services.pipewire = { enable = true; pulse.enable = true; };
+programs.steam.enable = true;
+# Then add SnailXR's flake module in Step 1 below.</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-d-void" aria-labelledby="tab-d-void" hidden>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Void Linux (glibc edition; non-systemd / runit &mdash; Void musl must build from source)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-d-void">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-d-void">sudo xbps-install -S libva libva-utils vulkan-loader pipewire \
+  android-tools fuse3 ffmpeg
+# Plus your GPU driver (intel-media-driver, mesa-vaapi, or nvidia).
+# Without systemd, use the AppImage or install the tarball with:
+./install.sh --no-service
+snail-server serve</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="callout callout-info">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <line x1="12" y1="16" x2="12" y2="12"/>
+              <line x1="12" y1="8" x2="12.01" y2="8"/>
+            </svg>
+            <div>
+              <strong>Using GNOME?</strong> Stock GNOME (Fedora, Arch, Debian) hides StatusNotifierItem system-tray icons by default.
+              Install the <strong>AppIndicator and KStatusNotifierItem Support</strong> GNOME Shell extension (already preinstalled on Ubuntu Desktop)
+              to see the SnailXR Server tray icon, or reopen the window anytime from the Applications menu.
+              Rootless desktop viewing in VR works on GNOME Wayland via <code class="inline-code">xdg-desktop-portal-gnome</code> + PipeWire.
             </div>
           </div>
         </section>
@@ -162,6 +215,7 @@ chmod +x SnailXR_Server-*-x86_64.AppImage
             <div class="seg" role="tablist" aria-label="PC installation method">
               <button class="seg-btn" type="button" role="tab" id="tab-pc-appimage" aria-controls="panel-pc-appimage" aria-selected="true" tabindex="0">AppImage</button>
               <button class="seg-btn" type="button" role="tab" id="tab-pc-tarball" aria-controls="panel-pc-tarball" aria-selected="false" tabindex="-1">Tarball</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-pc-nixos" aria-controls="panel-pc-nixos" aria-selected="false" tabindex="-1">NixOS (flake)</button>
               <button class="seg-btn" type="button" role="tab" id="tab-pc-root" aria-controls="panel-pc-root" aria-selected="false" tabindex="-1">Optional privileges</button>
             </div>
 
@@ -199,6 +253,40 @@ cd snailxr-*
               </div>
               <p>
                 Avoid running both <code class="inline-code">snailxr.service</code> and SnailXR Server at the same time, because two servers cannot bind the same ports.
+              </p>
+            </div>
+
+            <div role="tabpanel" id="panel-pc-nixos" aria-labelledby="tab-pc-nixos" hidden>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">NixOS flake + nixosModules.default (experimental)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-pc-nixos">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-pc-nixos"># In your system flake.nix:
+inputs.snailxr.url = "github:stwbzy/SnailXR";
+
+# Add to your nixosSystem modules:
+inputs.snailxr.nixosModules.default
+{
+  services.snailxr = {
+    enable = true;
+    openFirewall = true; # opens 39450/udp, 39451/tcp, 39452/udp
+    # enableHub = true;  # optional desktop tray app (set enableUserService = false)
+  };
+}
+
+# After nixos-rebuild switch, run once as your normal user (not root):
+snailxr-setup-nixos
+snailxr-doctor</code></pre>
+              </div>
+              <p>
+                <code class="inline-code">snailxr-setup-nixos</code> copies <code class="inline-code">vrclient.so</code> into
+                <code class="inline-code">~/.local/share/snailxr/current</code> so Steam&rsquo;s <code class="inline-code">pressure-vessel</code>
+                container can load it and Nix garbage collection cannot break <code class="inline-code">openvrpaths.vrpath</code>.
+                Re-run it after updating the flake input.
               </p>
             </div>
 
@@ -256,6 +344,7 @@ cd snailxr-*
             <div class="seg" role="tablist" aria-label="Firewall tool">
               <button class="seg-btn" type="button" role="tab" id="tab-fw-ufw" aria-controls="panel-fw-ufw" aria-selected="true" tabindex="0">UFW (Ubuntu / Arch)</button>
               <button class="seg-btn" type="button" role="tab" id="tab-fw-firewalld" aria-controls="panel-fw-firewalld" aria-selected="false" tabindex="-1">firewalld (Fedora)</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-fw-nixos" aria-controls="panel-fw-nixos" aria-selected="false" tabindex="-1">NixOS</button>
             </div>
 
             <div role="tabpanel" id="panel-fw-ufw" aria-labelledby="tab-fw-ufw">
@@ -287,6 +376,24 @@ sudo ufw allow from 192.168.0.0/24 to any port 39452 proto udp</code></pre>
 sudo firewall-cmd --reload</code></pre>
               </div>
             </div>
+
+            <div role="tabpanel" id="panel-fw-nixos" aria-labelledby="tab-fw-nixos" hidden>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Restrict to your LAN interface (replace enp3s0 with yours)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-fw-nixos">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-fw-nixos"># Either set services.snailxr.openFirewall = true; (all interfaces),
+# or open only on your LAN interface:
+networking.firewall.interfaces.enp3s0 = {
+  allowedTCPPorts = [ 39451 ];
+  allowedUDPPorts = [ 39450 39452 ];
+};</code></pre>
+              </div>
+            </div>
           </div>
 
           <div class="callout callout-warn">
@@ -304,25 +411,169 @@ sudo firewall-cmd --reload</code></pre>
         <section id="step-quest" class="guide-step">
           <div class="step-header">
             <span class="step-num num">3</span>
-            <h2>Sideload the Meta Quest APK</h2>
+            <h2>Sideload the headset APK</h2>
           </div>
-          <p>
-            Enable <strong>Developer Mode</strong> once in the Meta Horizon phone app, connect your Quest over USB-C,
-            accept <em>Allow USB debugging</em> inside the headset, and install <code class="inline-code">snailxr-&lt;version&gt;-quest.apk</code>
-            from the <strong>same release</strong> via <code class="inline-code">adb</code> (or drag the APK into SideQuest):
-          </p>
 
-          <div class="cmd-block">
-            <div class="cmd-header">
-              <span class="cmd-label">Verify and install the Quest client</span>
-              <button class="copy-btn" type="button" data-copy-target="cmd-quest">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                <span data-copy-label>Copy</span>
-              </button>
+          <div class="tab-group" data-tabs>
+            <div class="seg" role="tablist" aria-label="Headset APK">
+              <button class="seg-btn" type="button" role="tab" id="tab-hs-quest" aria-controls="panel-hs-quest" aria-selected="true" tabindex="0">Meta Quest</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-hs-pico" aria-controls="panel-hs-pico" aria-selected="false" tabindex="-1">PICO</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-hs-androidxr" aria-controls="panel-hs-androidxr" aria-selected="false" tabindex="-1">Android XR / Galaxy XR</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-hs-vive" aria-controls="panel-hs-vive" aria-selected="false" tabindex="-1">HTC Vive</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-hs-yvr" aria-controls="panel-hs-yvr" aria-selected="false" tabindex="-1">Play For Dream</button>
+              <button class="seg-btn" type="button" role="tab" id="tab-hs-steamframe" aria-controls="panel-hs-steamframe" aria-selected="false" tabindex="-1">Steam Frame / Generic</button>
             </div>
-            <pre><code id="cmd-quest">sha256sum -c snailxr-*-quest.apk.sha256
+
+            <div role="tabpanel" id="panel-hs-quest" aria-labelledby="tab-hs-quest">
+              <p>
+                Enable <strong>Developer Mode</strong> once in the Meta Horizon phone app, connect your Quest (2 / Pro / 3 / 3S) over USB-C,
+                accept <em>Allow USB debugging</em> inside the headset, and install <code class="inline-code">snailxr-&lt;version&gt;-quest.apk</code>
+                from the <strong>same release</strong> via <code class="inline-code">adb</code> (or drag the APK into SideQuest):
+              </p>
+
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Verify and install the Meta Quest client</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-quest">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-quest">sha256sum -c snailxr-*-quest.apk.sha256
 adb devices
 adb install -r snailxr-*-quest.apk</code></pre>
+              </div>
+              <p>
+                If <code class="inline-code">adb devices</code> reports <code class="inline-code">no permissions</code>, install your distro&rsquo;s
+                Android udev rules (<code class="inline-code">android-udev</code> on Arch, <code class="inline-code">android-sdk-platform-tools-common</code>
+                on Ubuntu/Debian, or <code class="inline-code">services.snailxr.enableQuestUdev = true</code> on NixOS) and replug the cable.
+              </p>
+            </div>
+
+            <div role="tabpanel" id="panel-hs-pico" aria-labelledby="tab-hs-pico" hidden>
+              <p>
+                <strong>Experimental (untested on real hardware):</strong> Supports PICO Neo3, PICO 4, PICO 4 Pro, PICO 4 Ultra, and Project Swan.
+                Do <strong>not</strong> install the Meta Quest APK on a PICO headset (nor vice versa): PICO OS requires a separate manifest
+                (<code class="inline-code">pvr.app.type=vr</code>). Starting with the next release after <code class="inline-code">v0.4.1</code>,
+                <code class="inline-code">snailxr-&lt;version&gt;-pico.apk</code> ships prebuilt on GitHub Releases, or you can build it from source:
+              </p>
+              <p>
+                Enable Developer Mode on PICO (<em>Settings &rarr; General &rarr; About &rarr; tap Software Version 7 times &rarr; Developer &rarr; USB Debugging</em>),
+                then build and sideload from a source checkout:
+              </p>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Build and install the experimental PICO APK</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-pico">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-pico">tools/build_quest_apk.sh --release --headset pico
+adb install -r apps/snail-quest/android/app/build/outputs/apk/snailxr-pico.apk</code></pre>
+              </div>
+              <p>
+                Includes PICO Motion Trackers (<code class="inline-code">XR_BD_body_tracking</code>). See
+                <a href="https://github.com/stwbzy/SnailXR/blob/main/apps/snail-quest/README.md#pico-apk" rel="noopener">apps/snail-quest/README.md</a>.
+              </p>
+            </div>
+
+            <div role="tabpanel" id="panel-hs-androidxr" aria-labelledby="tab-hs-androidxr" hidden>
+              <p>
+                <strong>Experimental (untested on real hardware):</strong> Targets <strong>Samsung Galaxy XR</strong> and other
+                <strong>Android XR</strong> headsets. Starting with the next release after <code class="inline-code">v0.4.1</code>,
+                install the unified <code class="inline-code">snailxr-&lt;version&gt;-openxr-experimental.apk</code> from Releases, or build
+                an isolated Android XR APK from source (<code class="inline-code">libopenxr.google.so</code>,
+                <code class="inline-code">FULL_SPACE_UNMANAGED</code>, and runtime <code class="inline-code">HAND_TRACKING</code>):
+              </p>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Build and install the experimental Android XR APK</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-androidxr">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-androidxr">tools/build_quest_apk.sh --release --headset androidxr
+adb install -r apps/snail-quest/android/app/build/outputs/apk/snailxr-androidxr.apk</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-hs-vive" aria-labelledby="tab-hs-vive" hidden>
+              <p>
+                <strong>Experimental (untested on real hardware):</strong> Targets <strong>HTC Vive Focus 3</strong>,
+                <strong>Vive XR Elite</strong>, and <strong>Vive Focus Vision</strong>. Included in the unified
+                <code class="inline-code">snailxr-&lt;version&gt;-openxr-experimental.apk</code> (releases after <code class="inline-code">v0.4.1</code>),
+                or build from source (<code class="inline-code">com.htc.intent.category.VRAPP</code> + <code class="inline-code">XR_HTC_vive_focus3_controller_interaction</code>):
+              </p>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Build and install the experimental HTC Vive APK</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-vive">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-vive">tools/build_quest_apk.sh --release --headset vive
+adb install -r apps/snail-quest/android/app/build/outputs/apk/snailxr-vive.apk</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-hs-yvr" aria-labelledby="tab-hs-yvr" hidden>
+              <p>
+                <strong>Experimental (untested on real hardware):</strong> Targets <strong>Play For Dream MR</strong> and
+                <strong>YVR 2</strong>. Included in <code class="inline-code">snailxr-&lt;version&gt;-openxr-experimental.apk</code>
+                (releases after <code class="inline-code">v0.4.1</code>), or build from source (<code class="inline-code">com.yvr.intent.category.VR</code>
+                + <code class="inline-code">XR_YVR_controller_interaction</code> with boolean <code class="inline-code">squeeze/click</code> grip mapping):
+              </p>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Build and install the experimental Play For Dream / YVR APK</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-yvr">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-yvr">tools/build_quest_apk.sh --release --headset yvr
+adb install -r apps/snail-quest/android/app/build/outputs/apk/snailxr-yvr.apk</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-hs-steamframe" aria-labelledby="tab-hs-steamframe" hidden>
+              <p>
+                <strong>Experimental (untested on real hardware):</strong> Targets <strong>Valve Steam Frame</strong> (inside Valve&rsquo;s
+                <strong>Lepton</strong> Android OpenXR container), <strong>Lynx R-1</strong>, <strong>Magic Leap 2</strong>, and other standard
+                OpenXR Android headsets. Included in <code class="inline-code">snailxr-&lt;version&gt;-openxr-experimental.apk</code>
+                (releases after <code class="inline-code">v0.4.1</code>), or build a clean Khronos <code class="inline-code">IMMERSIVE_HMD</code> APK from source:
+              </p>
+              <div class="cmd-block">
+                <div class="cmd-header">
+                  <span class="cmd-label">Build generic / Steam Frame APK (on Steam Frame, forward ADB to Lepton first)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-steamframe">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-copy-label>Copy</span>
+                  </button>
+                </div>
+                <pre><code id="cmd-steamframe">tools/build_quest_apk.sh --release --headset steamframe
+# Steam Frame only: enable Developer Mode, launch Lepton Development, then:
+adb forward tcp:5555 tcp:5555 &amp;&amp; adb connect localhost:5555
+adb install -r apps/snail-quest/android/app/build/outputs/apk/snailxr-generic.apk</code></pre>
+              </div>
+              <p>
+                Note: Steam Frame ships with Valve&rsquo;s native 6 GHz wireless streaming; a native SteamOS ARM64 Linux SnailXR client is a separate future path.
+              </p>
+            </div>
+          </div>
+
+          <div class="callout callout-info">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <line x1="12" y1="16" x2="12" y2="12"/>
+              <line x1="12" y1="8" x2="12.01" y2="8"/>
+            </svg>
+            <div>
+              <strong>Wired PCVR headsets (PSVR / PSVR2, Valve Index, Bigscreen Beyond):</strong> SnailXR streams encoded video to standalone OpenXR headsets and does not drive wired DisplayPort/HDMI headsets directly. On Linux, use <strong>Monado</strong> / <strong>Envision</strong> / <strong>PSVR2-DriverKit</strong> instead.
+            </div>
           </div>
         </section>
 
@@ -404,7 +655,7 @@ adb install -r snailxr-*-quest.apk</code></pre>
                 </tr>
                 <tr>
                   <td>No desktop screen inside VR</td>
-                  <td>Run <code class="inline-code">~/.local/share/snailxr/current/install.sh --with-capture</code> and restart the server.</td>
+                  <td>Verify <code class="inline-code">xdg-desktop-portal</code> + PipeWire (rootless capture, e.g. <code class="inline-code">xdg-desktop-portal-gnome</code> / <code class="inline-code">kde</code> / <code class="inline-code">hyprland</code>), or install optional DRM/KMS capture with <code class="inline-code">~/.local/share/snailxr/current/install.sh --with-capture</code> and restart the server.</td>
                 </tr>
               </tbody>
             </table>

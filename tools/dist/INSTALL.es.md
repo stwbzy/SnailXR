@@ -1,19 +1,19 @@
 # Instalar SnailXR
 
-*[English version](INSTALL.md)*
+*[English version](INSTALL.md)* · *[Guía web interactiva](https://stwbzy.github.io/SnailXR/guide.html)* · *[Matriz de compatibilidad](https://stwbzy.github.io/SnailXR/compatibility.html)*
 
-SnailXR transmite PCVR desde un PC con Linux a una Meta Quest por la red local. Tiene dos partes: el
-**lado PC** (un AppImage, o este tarball) y la **app del visor** (un APK). Ninguna necesita Rust ni el código fuente.
+SnailXR transmite PCVR desde un PC con Linux a una Meta Quest (o visores OpenXR independientes en fase experimental) por la red local. Tiene dos partes: el
+**lado PC** (un AppImage, este tarball o el flake de NixOS) y la **app del visor** (un APK). Ninguna necesita Rust ni el código fuente en distribuciones Linux convencionales.
 
 ## Qué se ha probado
 
-SnailXR se ha probado de extremo a extremo en una configuración de referencia:
+SnailXR se ha probado de extremo a extremo por el autor en Intel Arc A750 + Meta Quest 3S y ha sido verificado por la comunidad en NVIDIA NVENC + Meta Quest 2:
 
-| Parte | Probado | Experimental (puede no funcionar) |
+| Parte | Probado / Verificado | Experimental (se agradecen reportes) |
 | --- | --- | --- |
-| Visor | Meta Quest 3S | Quest 3, Quest Pro, Quest 2, otros visores |
-| GPU | Intel Arc A750 | otras Intel, AMD (VA-API), NVIDIA (NVENC) |
-| Escritorio | Hyprland (Wayland), distribución basada en Arch | KDE, GNOME, otros compositores, X11, otras distribuciones |
+| Visor | Meta Quest 3S (autor), Meta Quest 2 (comunidad) | Quest 3, Quest Pro, PICO (Neo3 / 4 / 4 Ultra), Samsung Galaxy XR (Android XR), HTC Vive Focus 3 / XR Elite / Vision, Play For Dream MR, Valve Steam Frame (vía Lepton), visores OpenXR Android genéricos |
+| GPU | Intel Arc A750 (autor), NVIDIA NVENC (comunidad) | otras Intel, AMD (VA-API), Vulkan Video opcional |
+| Escritorio | Hyprland (Wayland), distribución basada en Arch | KDE, GNOME, Cinnamon, Xfce, X11, Fedora, Ubuntu/Debian, Pop!_OS, Linux Mint, Xubuntu, SteamOS/Bazzite, NixOS, Void Linux (glibc) |
 | Steam | paquete nativo | Steam de Flatpak, Steam Snap |
 
 Se agradecen informes de otras configuraciones; incluye la salida de `snailxr-doctor`.
@@ -117,6 +117,77 @@ ejecutarlas con `sudo`. Puedes añadirlas más tarde ejecutando
   39741, que Linux puede dar a cualquier otro programa (Steam, por ejemplo); entonces los trackers no
   arrancan. Reserva 39741-39742 con un fichero en `/etc/sysctl.d/`.
 
+### En NixOS (flake)
+
+**No** instales el tarball FHS precompilado en NixOS (sus binarios esperan `/lib64/ld-linux-x86-64.so.2` y
+las opciones de root esperan `/usr/local` y `/etc` modificables). Si quieres probar el AppImage en NixOS,
+ejecútalo con `appimage-run` (`programs.appimage.enable = true;`). Para una instalación declarativa nativa,
+usa el `flake.nix` y `nixosModules.default` de SnailXR:
+
+```nix
+# flake.nix
+inputs.snailxr.url = "github:stwbzy/SnailXR";
+
+# En los módulos de tu configuración de NixOS:
+inputs.snailxr.nixosModules.default
+{
+  services.snailxr = {
+    enable = true;
+    # Abre 39450/udp, 39451/tcp y 39452/udp en todas las interfaces; en portátiles o
+    # redes públicas déjalo en false y ábrelos solo en tu interfaz LAN.
+    openFirewall = true;
+    # Opcional: instala la app de escritorio con bandeja (pon enableUserService = false si la usas):
+    # enableHub = true;
+    # Opcional: reserva TCP 39741-39742 para Standable FBE:
+    # enableStandablePorts = true;
+  };
+}
+```
+
+Tras `nixos-rebuild switch`, ejecuta una vez con tu usuario normal (sin root) para copiar `vrclient.so` y
+el runtime OpenXR a `~/.local/share/snailxr/current` (para que el contenedor `pressure-vessel` de Steam
+pueda cargarlos y el garbage collector de Nix no rompa `~/.config/openvr/openvrpaths.vrpath`):
+
+```sh
+snailxr-setup-nixos
+snailxr-doctor
+```
+
+Vuelve a ejecutar `snailxr-setup-nixos` cada vez que actualices el input del flake para mantener
+`vrclient.so` sincronizado.
+
+### Notas por distribución y escritorio (Arch, Fedora, Ubuntu/Pop!_OS/Mint/Xubuntu, Void, GNOME)
+
+- **Arch Linux:** Instala `libva`, `libva-utils`, `vulkan-icd-loader`, `pipewire-pulse`, `android-tools`,
+  `ffmpeg`, además del controlador de tu GPU (`intel-media-driver` + `vulkan-intel`, `mesa` +
+  `vulkan-radeon`, o `nvidia-utils`) y `fuse3` si usas el AppImage. Si `adb devices` muestra
+  `no permissions`, instala `android-udev`. También hay un `PKGBUILD` local en `packaging/aur/`
+  (`makepkg -si` y luego `snailxr-setup --enable`).
+- **Fedora:** Instala `libva`, `libva-utils`, `vulkan-loader`, `pipewire-pulseaudio`, `android-tools`
+  y `fuse3`. Para codificación VA-API H.264/HEVC en GPU AMD o Intel, instala los controladores de RPM
+  Fusion (`mesa-va-drivers-freeworld` o `intel-media-driver`). Abre los puertos LAN con `firewalld`.
+- **Ubuntu / Debian / Pop!_OS / Linux Mint / Xubuntu:** Instala tanto `libva2` **como `libva-drm2`**
+  (`snail-server` enlaza dinámicamente `libva-drm.so.2`), además de `libvulkan1`, `vainfo`,
+  `pipewire-pulse`, `adb`, `ffmpeg` y tu controlador VA-API (`intel-media-va-driver` /
+  `intel-media-va-driver-non-free` en Intel, `mesa-va-drivers` en AMD; en las ISO NVIDIA de Pop!_OS
+  NVENC ya viene listo, pero `libva2` y `libva-drm2` siguen siendo necesarios). Para el AppImage,
+  instala `fuse3` (SnailXR usa el runtime Type-2 con FUSE 3, no el antiguo `libfuse2`) o pasa
+  `--appimage-extract-and-run`. Para permisos USB de `adb`, instala `android-sdk-platform-tools-common`.
+  En **Linux Mint** (Cinnamon) y **Xubuntu** (Xfce), la bandeja del sistema funciona de serie; en
+  sesiones X11, usa `--with-capture` para ver el escritorio en VR.
+- **Void Linux (glibc, sin systemd):** Las releases precompiladas requieren la edición **glibc** de
+  Void Linux (en Void **musl** hay que compilar desde el código fuente). Instala `libva`, `libva-utils`,
+  `vulkan-loader`, `pipewire`, `android-tools`, `fuse3`, `ffmpeg` y el controlador de tu GPU
+  (`intel-media-driver`, `mesa-vaapi` o `nvidia`) con `xbps-install`. Como Void usa `runit` en lugar de
+  `systemd`, usa el AppImage (arranca con XDG autostart o la config de tu WM) o instala el tarball con
+  `./install.sh --no-service` y ejecuta `snail-server serve` (o un servicio `runit` de usuario).
+- **GNOME (Wayland / X11):** GNOME puro (Fedora, Arch, Debian) no muestra iconos en la bandeja del
+  sistema (StatusNotifierItem) por defecto. Instala la extensión de GNOME Shell **AppIndicator and
+  KStatusNotifierItem Support** (preinstalada en Ubuntu Desktop) para ver el icono de SnailXR Server;
+  sin ella, al cerrar la ventana el servidor sigue corriendo y puedes reabrir la ventana desde el menú
+  de aplicaciones o ejecutando `snailxr-hub`. Ver el escritorio en VR funciona **sin root** en GNOME
+  Wayland mediante `xdg-desktop-portal-gnome` + PipeWire.
+
 ### Comprobar el PC
 
 ```sh
@@ -145,7 +216,49 @@ adb install -r snailxr-<versión>-quest.apk
 
 4. En el visor, abre la biblioteca de apps y lanza **SnailXR** (está en *Orígenes desconocidos*).
 
+Si `adb devices` muestra `no permissions` (o `????????????`), instala las reglas udev de Android en tu PC
+(`android-udev` en Arch, `android-sdk-platform-tools-common` en Ubuntu/Debian, o
+`services.snailxr.enableQuestUdev = true` en NixOS), vuelve a conectar el cable USB-C y acepta el aviso
+en el visor.
+
 Usa el APK y el tarball del PC de la **misma release**.
+
+### Otros visores independientes (experimental — sin probar en hardware real)
+
+**No** instales `snailxr-<versión>-quest.apk` en visores que no sean Meta (ni viceversa). A partir de
+la siguiente release tras `v0.4.1`, GitHub Releases incluirá dos APKs experimentales firmados junto a
+`-quest.apk`: **`snailxr-<versión>-pico.apk`** (PICO) y **`snailxr-<versión>-openxr-experimental.apk`**
+(unificado para Android XR / Galaxy XR, HTC Vive Focus/XR Elite/Vision, Play For Dream MR, Steam Frame
+vía Lepton y visores OpenXR genéricos). También puedes compilar cualquier target desde fuente:
+
+```sh
+tools/build_quest_apk.sh --release --headset <pico|openxr|androidxr|vive|yvr|generic|steamframe>
+adb install -r apps/snail-quest/android/app/build/outputs/apk/snailxr-<target>.apk
+```
+
+- **PICO (Neo3 / PICO 4 / PICO 4 Pro / PICO 4 Ultra / Project Swan):** `--headset pico`
+  (`pvr.app.type=vr`, mandos PICO + PICO Motion Trackers vía `XR_BD_body_tracking`). Activa el modo
+  desarrollador en *Ajustes → General → Acerca de → pulsa 7 veces Versión de software → Desarrollador →
+  Depuración USB*.
+- **Android XR (Samsung Galaxy XR y visores Android XR):** `--headset androidxr`
+  (`libopenxr.google.so`, `PROPERTY_XR_ACTIVITY_START_MODE=FULL_SPACE_UNMANAGED`, permiso en ejecución
+  `android.permission.HAND_TRACKING`, Touch + `XR_KHR_generic_controller` + `XR_EXT_hand_tracking`).
+- **HTC Vive independientes (Vive Focus 3 / Vive XR Elite / Vive Focus Vision):** `--headset vive`
+  (`com.htc.intent.category.VRAPP`, `XR_HTC_vive_focus3_controller_interaction`).
+- **Play For Dream MR / YVR 2:** `--headset yvr`
+  (`com.yvr.intent.category.VR`, `XR_YVR_controller_interaction`).
+- **Valve Steam Frame (vía Lepton) y otros visores OpenXR Android (Lynx R-1, Magic Leap 2):**
+  `--headset steamframe` (alias de `generic`, genera `snailxr-generic.apk` con manifiesto limpio
+  Khronos `IMMERSIVE_HMD` y `XR_KHR_generic_controller`). En Steam Frame, activa el modo desarrollador,
+  abre *Lepton Development*, reenvía ADB (`adb forward tcp:5555 tcp:5555 && adb connect localhost:5555`)
+  e instala el APK. Ten en cuenta que Steam Frame ya incluye Steam Link nativo de 6 GHz; un cliente
+  nativo Linux ARM64 para SteamOS es una vía futura separada.
+- **Visores PCVR por cable (PlayStation VR / PSVR2, Valve Index, Bigscreen Beyond):** No son
+  compatibles con la arquitectura de streaming de SnailXR (no tienen SO ni decodificador propio; se
+  conectan directo por DisplayPort/HDMI). En Linux usa **Monado** / **Envision** / **PSVR2-DriverKit**.
+
+Consulta `apps/snail-quest/README.md#other-headsets-experimental-apks` para capacidades y
+limitaciones de cada visor.
 
 ## 3. Conectar y emparejar
 
@@ -265,7 +378,7 @@ SNAILXR_SERVE_ARGS=--render-node /dev/dri/renderD129
 | `journalctl --user` no muestra nada | algunos sistemas no guardan registro de usuario; ejecuta `snail-server serve` en una terminal |
 | El juego arranca en el monitor y no en VR | `snailxr-doctor` (sección OpenVR runtime) y reinicia el juego |
 | Aviso sobre el búfer de envío | `sudo sysctl -w net.core.wmem_max=8388608` |
-| No se ve el escritorio en VR | `--with-capture` y luego `systemctl --user restart snailxr` |
+| No se ve el escritorio en VR | Comprueba `xdg-desktop-portal` + PipeWire (`xdg-desktop-portal-gnome`/`kde`/`hyprland`) para captura sin root, o instala DRM/KMS opcional con `--with-capture` y reinicia el servidor |
 
 ## Actualizar
 

@@ -254,7 +254,8 @@
               <div class="seg" role="tablist" aria-label="Install method">
                 <button class="seg-btn" type="button" role="tab" id="tab-appimage" aria-controls="panel-appimage" aria-selected="true">AppImage</button>
                 <button class="seg-btn" type="button" role="tab" id="tab-tarball" aria-controls="panel-tarball" aria-selected="false" tabindex="-1">Terminal</button>
-                <button class="seg-btn" type="button" role="tab" id="tab-aur" aria-controls="panel-aur" aria-selected="false" tabindex="-1">Arch</button>
+                <button class="seg-btn" type="button" role="tab" id="tab-arch" aria-controls="panel-arch" aria-selected="false" tabindex="-1">Arch</button>
+                <button class="seg-btn" type="button" role="tab" id="tab-nixos" aria-controls="panel-nixos" aria-selected="false" tabindex="-1">NixOS</button>
               </div>
               <div role="tabpanel" id="panel-appimage" aria-labelledby="tab-appimage">
                 <div class="cmd">
@@ -273,12 +274,21 @@ snailxr-doctor</code></pre>
                   <button class="copy-btn" type="button" data-copy-target="cmd-tarball"><span data-copy-label>Copy</span></button>
                 </div>
               </div>
-              <div role="tabpanel" id="panel-aur" aria-labelledby="tab-aur" hidden>
+              <div role="tabpanel" id="panel-arch" aria-labelledby="tab-arch" hidden>
                 <div class="cmd">
-                  <pre tabindex="0"><code id="cmd-aur"># Install snailxr-bin, or run makepkg -si in packaging/aur
+                  <pre tabindex="0"><code id="cmd-arch"># Local PKGBUILD in packaging/aur (makepkg -si), then:
 snailxr-setup --enable
 snailxr-doctor</code></pre>
-                  <button class="copy-btn" type="button" data-copy-target="cmd-aur"><span data-copy-label>Copy</span></button>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-arch"><span data-copy-label>Copy</span></button>
+                </div>
+              </div>
+              <div role="tabpanel" id="panel-nixos" aria-labelledby="tab-nixos" hidden>
+                <div class="cmd">
+                  <pre tabindex="0"><code id="cmd-nixos"># Add github:stwbzy/SnailXR + nixosModules.default (see Setup guide)
+# After nixos-rebuild switch, run once as your user:
+snailxr-setup-nixos
+snailxr-doctor</code></pre>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-nixos"><span data-copy-label>Copy</span></button>
                 </div>
               </div>
             </div>

@@ -81,13 +81,14 @@
 
 Pre-built binaries — **SnailXR Server** (`AppImage`), Linux **tarball**, and **Quest APK** — are published on the [**Releases**](https://github.com/stwbzy/SnailXR/releases) page. Neither Rust nor the source tree is needed to install and play.
 
-Full step-by-step instructions: **[Installation Guide (English)](tools/dist/INSTALL.md)** · **[Guía de instalación (Español)](tools/dist/INSTALL.es.md)**
-
 <br clear="left"/>
+
+> [!TIP]
+> **Full documentation & interactive setup guide:** Visit [**stwbzy.github.io/SnailXR/guide.html**](https://stwbzy.github.io/SnailXR/guide.html) for copy-pasteable per-distro instructions (Arch, Fedora, Ubuntu/Debian, SteamOS/Bazzite, NixOS, GNOME, firewall rules, Quest & PICO) and [**Compatibility Matrix**](https://stwbzy.github.io/SnailXR/compatibility.html). Offline guides also ship in-repo: **[INSTALL.md (English)](tools/dist/INSTALL.md)** · **[INSTALL.es.md (Español)](tools/dist/INSTALL.es.md)**.
 
 ### 1. Install on your Linux PC
 
-Ensure your PC has a Vulkan driver and hardware encoding (`libva` + `intel-media-driver` or Mesa VA-API on Intel/AMD; proprietary driver with NVENC + `libva` on NVIDIA), PipeWire (`pipewire-pulse`) or PulseAudio, and Steam with Proton (no Python or `jq` required). Keep the PC wired to Ethernet and the Quest on 5 GHz or 6 GHz Wi-Fi on the same local network, or connect over USB-C with `adb`.
+Ensure your PC has a Vulkan driver and hardware encoding (`libva` + `intel-media-driver` or Mesa VA-API on Intel/AMD; proprietary driver with NVENC + `libva` on NVIDIA), PipeWire (`pipewire-pulse`) or PulseAudio, and Steam with Proton (no Python or `jq` required). Keep the PC wired to Ethernet and the headset on 5 GHz or 6 GHz Wi-Fi on the same local network, or connect over USB-C with `adb`.
 
 **Option A — Desktop app (`AppImage`, recommended):**
 
@@ -96,7 +97,7 @@ chmod +x SnailXR_Server-*-x86_64.AppImage
 ./SnailXR_Server-*-x86_64.AppImage
 ```
 
-SnailXR Server walks you through 3 steps: user-local install, an optional copy-paste command for extra permissions, and headset pairing. It adds **SnailXR Server** to your application menu and tray; you can delete the AppImage afterwards.
+SnailXR Server walks you through 3 steps: user-local install, an optional copy-paste command for extra permissions, and headset pairing. It adds **SnailXR Server** to your application menu and tray; you can delete the AppImage afterwards. If FUSE 3 is missing, install `fuse3` or pass `--appimage-extract-and-run` (on NixOS, use the flake below or `appimage-run`).
 
 **Option B — Terminal & `systemd` user service (tarball, no `sudo`):**
 
@@ -108,18 +109,69 @@ cd snailxr-*
 snailxr-doctor
 ```
 
-**Option C — NixOS / AUR:** A Nix flake exposing the package and `nixosModules.default` lives in [`flake.nix`](flake.nix), and an Arch `PKGBUILD` lives in [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD).
+**Option C — NixOS (flake):**
 
-Optional root features (all off by default; inspectable before running): desktop viewing in VR works **without root** via `xdg-desktop-portal` + PipeWire; add `--with-capture` for zero-overhead DRM/KMS capture (`cap_sys_admin`), `--with-uinput-rule` to control your PC mouse/keyboard/virtual gamepad from VR, or `--with-standable-ports` to reserve TCP `39741–39742` for Standable FBE.
+Do **not** use the FHS tarball on NixOS (it expects `/lib64/ld-linux-x86-64.so.2` and mutable `/usr/local`). Instead, add SnailXR's [`flake.nix`](flake.nix) to your system configuration:
 
-### 2. Install on your Meta Quest
+```nix
+# flake.nix
+inputs.snailxr.url = "github:stwbzy/SnailXR";
 
-Enable **Developer Mode** on your Meta account and headset once, connect over USB-C with USB debugging allowed, and sideload `snailxr-<version>-quest.apk` from the **same release** using **SideQuest** or `adb`:
+# In your nixosSystem modules:
+inputs.snailxr.nixosModules.default
+{
+  services.snailxr = {
+    enable = true;
+    # Open LAN ports (39450/udp, 39451/tcp, 39452/udp); prefer per-interface rules on public networks:
+    openFirewall = true;
+    # Optional: also install the desktop tray GUI (set enableUserService = false if using the GUI):
+    # enableHub = true;
+  };
+}
+```
+
+After `nixos-rebuild switch`, run once as your normal user (not root) to sync the OpenVR/OpenXR runtimes into `~/.local/share/snailxr/current` (where Steam's `pressure-vessel` container can load them) and verify:
+
+```sh
+snailxr-setup-nixos
+snailxr-doctor
+```
+
+**Distro & desktop notes:**
+- **Arch Linux:** Pre-built binaries work directly via AppImage/tarball, or build a local package with `cd packaging/aur && makepkg -si` (update `_pkgver` if needed) followed by `snailxr-setup --enable`. Install `libva`, `vulkan-icd-loader`, `pipewire-pulse`, `android-tools`, `android-udev`, `fuse3`, plus your GPU driver (`intel-media-driver` + `vulkan-intel`, `mesa` + `vulkan-radeon`, or `nvidia-utils`).
+- **Fedora:** Install `libva`, `libva-utils`, `vulkan-loader`, `pipewire-pulseaudio`, `android-tools`, and `fuse3` (for AMD/Intel VA-API H.264/HEVC encoding, enable RPM Fusion `mesa-va-drivers-freeworld` or `intel-media-driver`). Open LAN ports in `firewalld`.
+- **Ubuntu / Debian / Pop!_OS / Linux Mint / Xubuntu:** Install both `libva2` and **`libva-drm2`** (`snail-server` dynamically links `libva-drm.so.2`), plus `libvulkan1`, `pipewire-pulse`, `adb`, `android-sdk-platform-tools-common`, `vainfo`, and your VA-API driver (`intel-media-va-driver` or `mesa-va-drivers`; on Pop!_OS NVIDIA ISOs, NVENC ships out of the box but `libva2` + `libva-drm2` are still required). For the AppImage, install `fuse3` or pass `--appimage-extract-and-run`.
+- **Void Linux (glibc, non-systemd):** Pre-built binaries require the **glibc** edition (Void musl must build from source). Install `libva`, `libva-utils`, `vulkan-loader`, `pipewire`, `android-tools`, `fuse3`, and your GPU driver via `xbps-install`. Because Void uses `runit` instead of `systemd`, use the AppImage or install the tarball with `./install.sh --no-service` and launch `snail-server serve` (or a `runit`/WM autostart entry).
+- **GNOME:** Stock GNOME (Fedora, Arch, Debian) hides StatusNotifierItem tray icons — install the **AppIndicator and KStatusNotifierItem Support** extension (preinstalled on Ubuntu Desktop; Cinnamon/Xfce on Linux Mint and Xubuntu show tray icons natively) to see the SnailXR Server tray icon, or reopen it anytime from the app menu. Rootless desktop viewing in VR works on GNOME Wayland via `xdg-desktop-portal-gnome` + PipeWire (no root required).
+- **Optional root features (tarball/AppImage, all off by default):** Desktop viewing works **without root** via `xdg-desktop-portal` + PipeWire; add `--with-capture` for zero-overhead DRM/KMS capture (`cap_sys_admin`), `--with-uinput-rule` to control your PC mouse/keyboard/virtual gamepad from VR, or `--with-standable-ports` to reserve TCP `39741–39742` for Standable FBE.
+
+### 2. Install on your headset (Meta Quest & experimental OpenXR headsets)
+
+**Meta Quest (Quest 2 / 3 / 3S / Pro):** Enable **Developer Mode** on your Meta account and headset once, connect over USB-C with *Allow USB debugging* accepted, and sideload `snailxr-<version>-quest.apk` from the **same release** using **SideQuest** or `adb`:
 
 ```sh
 sha256sum -c snailxr-*-quest.apk.sha256
+adb devices
 adb install -r snailxr-*-quest.apk
 ```
+
+If `adb devices` prints `no permissions`, install your distro's Android udev rules (`android-udev` on Arch, `android-sdk-platform-tools-common` on Ubuntu/Debian, or `services.snailxr.enableQuestUdev = true` on NixOS) and reconnect the cable.
+
+**Other standalone OpenXR headsets (experimental — untested on real hardware):** Do **not** flash the Meta Quest APK onto non-Meta headsets. Starting with the next release after `v0.4.1`, GitHub Releases ship two additional signed experimental APKs alongside `-quest.apk`: **`snailxr-<version>-pico.apk`** (for PICO) and **`snailxr-<version>-openxr-experimental.apk`** (unified for Android XR / Galaxy XR, HTC Vive Focus/XR Elite/Vision, Play For Dream MR, Steam Frame via Lepton, and generic OpenXR HMDs). You can also build any target from source right now:
+
+```sh
+tools/build_quest_apk.sh --release --headset <pico|openxr|androidxr|vive|yvr|generic|steamframe>
+adb install -r apps/snail-quest/android/app/build/outputs/apk/snailxr-<target>.apk
+```
+
+- **PICO (Neo3 / 4 / 4 Pro / 4 Ultra / Project Swan):** `--headset pico` (`pvr.app.type=vr`, PICO controllers & `XR_BD_body_tracking` Motion Trackers).
+- **Android XR (Samsung Galaxy XR & Android XR HMDs):** `--headset androidxr` (`libopenxr.google.so`, `FULL_SPACE_UNMANAGED`, runtime `HAND_TRACKING`, Touch + `XR_KHR_generic_controller`).
+- **HTC Vive standalone (Focus 3 / XR Elite / Focus Vision):** `--headset vive` (`com.htc.intent.category.VRAPP`, `XR_HTC_vive_focus3_controller_interaction`).
+- **Play For Dream MR / YVR 2:** `--headset yvr` (`com.yvr.intent.category.VR`, `XR_YVR_controller_interaction`).
+- **Valve Steam Frame (via Lepton) & other OpenXR Android HMDs (Lynx R-1, Magic Leap 2):** `--headset steamframe` (alias for `generic`, clean Khronos `IMMERSIVE_HMD` manifest + `XR_KHR_generic_controller`). On Steam Frame, enable Developer Mode and install into a running *Lepton Development* container over ADB (`adb connect localhost:5555`); note that Steam Frame also ships with Valve's native 6 GHz wireless streaming, and a native SteamOS ARM64 client is a separate future path.
+- **Wired PCVR headsets (PlayStation VR / PSVR2, Valve Index, Bigscreen Beyond):** Not applicable to SnailXR — wired HMDs have no standalone OS/decoder and connect directly to the PC GPU over DisplayPort/HDMI. On Linux, use **Monado** / **Envision** / **PSVR2-DriverKit** instead.
+
+See [Other headsets (experimental APKs)](apps/snail-quest/README.md#other-headsets-experimental-apks) for per-headset OpenXR capabilities and limitations.
 
 ### 3. Pair & play
 
@@ -159,10 +211,10 @@ SnailXR is tested end-to-end by the author on a reference Intel Arc setup and ad
 
 | Component | Author Verified | Community Verified | Experimental (feedback welcome) |
 | --- | --- | --- | --- |
-| **Headset** | Meta Quest 3S | Meta Quest 2 (PR #1: dynamic IPD/FOV optics) | Quest 3, Quest Pro, other OpenXR headsets |
+| **Headset** | Meta Quest 3S | Meta Quest 2 (PR #1: dynamic IPD/FOV optics) | Quest 3, Quest Pro (`XR_FB_touch_controller_pro`), PICO (Neo3 / 4 / 4 Ultra), Samsung Galaxy XR (Android XR), HTC Vive Focus 3 / XR Elite / Vision, Play For Dream MR, Valve Steam Frame (via Lepton), generic OpenXR Android HMDs *(wired HMDs like PSVR/PSVR2 use Monado instead)* |
 | **GPU & encoder** | Intel Arc A750 (VA-API) | NVIDIA NVENC (PR #1: HEVC 1440×1616/eye, SSW auto) | Other Intel GPUs, AMD (VA-API), opt-in Vulkan Video |
 | **Desktop capture** | Hyprland (Wayland, DRM/KMS & PipeWire portal) | `nvidia-drm` (PR #1: monotonic timer pacing fallback) | KDE, GNOME, other Wayland compositors, X11 |
-| **Distro / Steam** | Arch-based Linux, native Steam | — | Other Linux distros, NixOS flake, Flatpak Steam, Steam Snap |
+| **Distro / Steam** | Arch-based Linux, native Steam | — | Fedora, Ubuntu/Debian, Pop!_OS, Linux Mint, Xubuntu, SteamOS/Bazzite, NixOS flake, Void Linux (glibc), Flatpak Steam, Steam Snap |
 
 ---
 
@@ -237,7 +289,7 @@ SnailXR's mascot is **Lag** — a snail wearing a VR headset, always drawn in si
 
 ## Build from source
 
-Requires a current stable Rust toolchain (`rustfmt`, `clippy`). Android APK builds require the Android SDK/NDK and Gradle; Linux GPU/OpenVR checks use Vulkan and VA-API (or CUDA/NVENC) drivers. Nix users can also build directly via [`flake.nix`](flake.nix) (`nix build`).
+Requires a current stable Rust toolchain (`rustfmt`, `clippy`). Android APK builds require the Android SDK/NDK and Gradle; Linux GPU/OpenVR checks use Vulkan and VA-API (or CUDA/NVENC) drivers. Nix users can build via [`flake.nix`](flake.nix) (`nix build`, `nix build .#snailxr-hub`) or enter a dev shell (`nix develop`).
 
 ```sh
 # Check and test all root workspace crates on host

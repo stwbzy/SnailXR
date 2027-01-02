@@ -9,7 +9,7 @@
   <title>Compatibility Matrix — SnailXR</title>
   <meta name="description" content="Filterable compatibility matrix for SnailXR: supported and experimental GPUs, encoders (VA-API, NVENC), Linux distributions, Meta Quest headsets, OpenVR/OpenXR runtimes, and desktop/OBS capture.">
   <meta property="og:title" content="SnailXR Compatibility Matrix">
-  <meta property="og:description" content="Real hardware, distro, encoder, headset, and runtime support status for SnailXR v0.2.0.">
+  <meta property="og:description" content="Real hardware, distro, encoder, headset, and runtime support status for SnailXR v0.4.1.">
   <meta property="og:image" content="https://stwbzy.github.io/SnailXR/assets/social-preview.png">
   <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
   <link rel="stylesheet" href="./styles.css">
@@ -84,7 +84,7 @@
             <button class="seg-btn" type="button" data-filter-status="planned" aria-pressed="false">Planned</button>
           </div>
           <div class="compat-summary">
-            <span class="num" data-compat-count>Showing 21 of 21 components</span>
+            <span class="num" data-compat-count>Showing 32 of 32 components</span>
           </div>
         </div>
       </div>
@@ -168,12 +168,66 @@
             </tr>
             <tr data-compat-row data-category="headset" data-status="experimental">
               <td>
-                <div class="compat-name">Quest Pro &amp; other OpenXR Android headsets</div>
-                <div class="compat-sub">Portable OpenXR + Vulkan core</div>
+                <div class="compat-name">PICO Neo3 / PICO 4 / PICO 4 Ultra</div>
+                <div class="compat-sub">Dedicated APK (-pico.apk / --headset pico) &middot; XR_BD_body_tracking</div>
               </td>
               <td class="compat-cat">Headset</td>
               <td><span class="chip" data-tone="warn">Experimental</span></td>
-              <td class="compat-notes">Core streaming, SSW synthesis, and Arpa UI rely on portable OpenXR/Vulkan; Meta-specific depth and body extensions disable cleanly when absent.</td>
+              <td class="compat-notes">Untested on real PICO hardware. Requires its own <code class="inline-code">--headset pico</code> build (do not flash the Quest APK). Supports PICO Motion Trackers; no <code class="inline-code">XR_META_environment_depth</code> on Neo3/4/4 Ultra.</td>
+            </tr>
+            <tr data-compat-row data-category="headset" data-status="experimental">
+              <td>
+                <div class="compat-name">Meta Quest Pro</div>
+                <div class="compat-sub">Quest APK &middot; XR_FB_touch_controller_pro</div>
+              </td>
+              <td class="compat-cat">Headset</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Uses the standard Meta Quest APK with native <code class="inline-code">XR_FB_touch_controller_pro</code> bindings for Touch Pro controllers; community confirmation welcome.</td>
+            </tr>
+            <tr data-compat-row data-category="headset" data-status="experimental">
+              <td>
+                <div class="compat-name">Samsung Galaxy XR &amp; Android XR</div>
+                <div class="compat-sub">Unified -openxr-experimental.apk (--headset openxr / androidxr) &middot; OpenXR 1.1</div>
+              </td>
+              <td class="compat-cat">Headset</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Untested on real hardware. Includes <code class="inline-code">libopenxr.google.so</code>, <code class="inline-code">FULL_SPACE_UNMANAGED</code> start mode, runtime <code class="inline-code">HAND_TRACKING</code> permission, and <code class="inline-code">XR_KHR_generic_controller</code> + Touch controller bindings.</td>
+            </tr>
+            <tr data-compat-row data-category="headset" data-status="experimental">
+              <td>
+                <div class="compat-name">HTC Vive Focus 3 / XR Elite / Focus Vision</div>
+                <div class="compat-sub">Unified -openxr-experimental.apk (--headset openxr / vive) &middot; XR_HTC_vive_focus3_controller_interaction</div>
+              </td>
+              <td class="compat-cat">Headset</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Untested on real hardware. Adds <code class="inline-code">com.htc.intent.category.VRAPP</code> and Focus 3 controller bindings (without face-button touch paths). Lacks <code class="inline-code">XR_FB_passthrough</code> and <code class="inline-code">XR_FB_display_refresh_rate</code>.</td>
+            </tr>
+            <tr data-compat-row data-category="headset" data-status="experimental">
+              <td>
+                <div class="compat-name">Play For Dream MR / YVR 2</div>
+                <div class="compat-sub">Unified -openxr-experimental.apk (--headset openxr / yvr) &middot; XR_YVR_controller_interaction</div>
+              </td>
+              <td class="compat-cat">Headset</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Untested on real hardware. Adds <code class="inline-code">com.yvr.intent.category.VR</code> and binds YVR controllers with boolean <code class="inline-code">squeeze/click</code> grip mapping.</td>
+            </tr>
+            <tr data-compat-row data-category="headset" data-status="experimental">
+              <td>
+                <div class="compat-name">Valve Steam Frame (via Lepton)</div>
+                <div class="compat-sub">Unified -openxr-experimental.apk (--headset openxr / steamframe) &middot; XR_KHR_generic_controller</div>
+              </td>
+              <td class="compat-cat">Headset</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Untested on real hardware. Clean Khronos <code class="inline-code">IMMERSIVE_HMD</code> APK targeting Valve&rsquo;s Lepton Android OpenXR container (Touch emulation + <code class="inline-code">XR_KHR_generic_controller</code>). Native SteamOS ARM64 client is a separate future path.</td>
+            </tr>
+            <tr data-compat-row data-category="headset" data-status="experimental">
+              <td>
+                <div class="compat-name">Other Khronos OpenXR Android headsets</div>
+                <div class="compat-sub">Unified -openxr-experimental.apk (--headset openxr / generic) &middot; Lynx R-1, Magic Leap 2</div>
+              </td>
+              <td class="compat-cat">Headset</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Portable OpenXR + Vulkan core with no vendor manifest tags; Meta/PICO extensions disable cleanly when absent.</td>
             </tr>
 
             <!-- Linux Distro -->
@@ -189,11 +243,11 @@
             <tr data-compat-row data-category="distro" data-status="experimental">
               <td>
                 <div class="compat-name">Fedora Linux</div>
-                <div class="compat-sub">AppImage / Tarball &middot; firewalld diagnostics</div>
+                <div class="compat-sub">AppImage / Tarball &middot; firewalld &middot; RPM Fusion VA-API</div>
               </td>
               <td class="compat-cat">Linux Distro</td>
               <td><span class="chip" data-tone="warn">Experimental</span></td>
-              <td class="compat-notes">Release binaries are built inside Steam Runtime 3 <code class="inline-code">sniper</code> (glibc 2.31) for portability. v0.2.0 adds active-zone and rich-rule <code class="inline-code">firewalld</code> detection in <code class="inline-code">snailxr-doctor</code>.</td>
+              <td class="compat-notes">Release binaries are built inside Steam Runtime 3 <code class="inline-code">sniper</code> (glibc 2.31). Install RPM Fusion VA-API drivers for AMD/Intel H.264/HEVC encoding; includes active-zone <code class="inline-code">firewalld</code> detection in <code class="inline-code">snailxr-doctor</code>.</td>
             </tr>
             <tr data-compat-row data-category="distro" data-status="experimental">
               <td>
@@ -202,7 +256,52 @@
               </td>
               <td class="compat-cat">Linux Distro</td>
               <td><span class="chip" data-tone="warn">Experimental</span></td>
-              <td class="compat-notes">Compatible with glibc &ge; 2.31 x86_64 releases; includes hardened UFW rule checking in <code class="inline-code">snailxr-doctor</code> and <code class="inline-code">snail-hub-core</code>.</td>
+              <td class="compat-notes">Compatible with glibc &ge; 2.31 x86_64 releases; requires both <code class="inline-code">libva2</code> and <code class="inline-code">libva-drm2</code> plus <code class="inline-code">fuse3</code> (or <code class="inline-code">--appimage-extract-and-run</code>). Includes hardened UFW checks in <code class="inline-code">snailxr-doctor</code>.</td>
+            </tr>
+            <tr data-compat-row data-category="distro" data-status="experimental">
+              <td>
+                <div class="compat-name">Pop!_OS</div>
+                <div class="compat-sub">AppImage / Tarball &middot; Ubuntu-based &middot; NVIDIA ISO ready</div>
+              </td>
+              <td class="compat-cat">Linux Distro</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Uses the Ubuntu/Debian package set (<code class="inline-code">libva2</code> + <code class="inline-code">libva-drm2</code> + <code class="inline-code">fuse3</code>). NVIDIA ISOs ship proprietary NVENC drivers out of the box, but <code class="inline-code">libva2</code> and <code class="inline-code">libva-drm2</code> are still required.</td>
+            </tr>
+            <tr data-compat-row data-category="distro" data-status="experimental">
+              <td>
+                <div class="compat-name">Linux Mint</div>
+                <div class="compat-sub">AppImage / Tarball &middot; Cinnamon / MATE / Xfce (X11)</div>
+              </td>
+              <td class="compat-cat">Linux Distro</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Ubuntu LTS-based (<code class="inline-code">libva2</code> + <code class="inline-code">libva-drm2</code> + <code class="inline-code">fuse3</code>). System tray works natively on Cinnamon/Xfce; on X11 sessions, use <code class="inline-code">--with-capture</code> for desktop viewing in VR.</td>
+            </tr>
+            <tr data-compat-row data-category="distro" data-status="experimental">
+              <td>
+                <div class="compat-name">Xubuntu</div>
+                <div class="compat-sub">AppImage / Tarball &middot; Xfce (X11) &middot; UFW</div>
+              </td>
+              <td class="compat-cat">Linux Distro</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Ubuntu-based with Xfce (<code class="inline-code">libva2</code> + <code class="inline-code">libva-drm2</code> + <code class="inline-code">fuse3</code>). SnailXR Server tray icon works natively on the Xfce panel; use <code class="inline-code">--with-capture</code> for X11 desktop capture.</td>
+            </tr>
+            <tr data-compat-row data-category="distro" data-status="experimental">
+              <td>
+                <div class="compat-name">Void Linux (glibc)</div>
+                <div class="compat-sub">AppImage / Tarball (--no-service) &middot; runit (non-systemd)</div>
+              </td>
+              <td class="compat-cat">Linux Distro</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Prebuilt releases require the <strong>glibc</strong> edition (Void musl must build from source). Without <code class="inline-code">systemd</code>, run the AppImage or install the tarball with <code class="inline-code">./install.sh --no-service</code> and start <code class="inline-code">snail-server serve</code> (or a <code class="inline-code">runit</code> service).</td>
+            </tr>
+            <tr data-compat-row data-category="distro" data-status="experimental">
+              <td>
+                <div class="compat-name">NixOS (flake)</div>
+                <div class="compat-sub">flake.nix &middot; nixosModules.default &middot; snailxr-setup-nixos</div>
+              </td>
+              <td class="compat-cat">Linux Distro</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Declarative flake exposing <code class="inline-code">snailxr</code>, <code class="inline-code">snailxr-hub</code>, <code class="inline-code">nixosModules.default</code> (user services, uinput, Quest/PICO udev, optional <code class="inline-code">snail-capture</code> wrapper), and <code class="inline-code">snailxr-setup-nixos</code> for Steam <code class="inline-code">pressure-vessel</code> OpenVR registration.</td>
             </tr>
             <tr data-compat-row data-category="distro" data-status="experimental">
               <td>
@@ -283,20 +382,20 @@
             <tr data-compat-row data-category="capture" data-status="experimental">
               <td>
                 <div class="compat-name">KDE Plasma, GNOME &amp; X11 desktop view</div>
-                <div class="compat-sub">snail-capture monitor path</div>
+                <div class="compat-sub">Rootless PipeWire portal or optional DRM/KMS helper</div>
               </td>
               <td class="compat-cat">Desktop &amp; OBS</td>
               <td><span class="chip" data-tone="warn">Experimental</span></td>
-              <td class="compat-notes">Full-monitor DRM/KMS capture is compositor-independent; per-window focus &amp; cropping IPC currently targets Hyprland.</td>
+              <td class="compat-notes">Works rootless via <code class="inline-code">xdg-desktop-portal</code> + PipeWire or via optional <code class="inline-code">snail-capture</code>. On stock GNOME (Fedora/Arch/Debian), install the AppIndicator extension to see the SnailXR Server tray icon.</td>
             </tr>
-            <tr data-compat-row data-category="capture" data-status="planned">
+            <tr data-compat-row data-category="capture" data-status="experimental">
               <td>
                 <div class="compat-name">XDG Desktop Portal + PipeWire capture</div>
-                <div class="compat-sub">Unprivileged Wayland fallback</div>
+                <div class="compat-sub">Rootless Wayland DMA-BUF / SHM capture</div>
               </td>
               <td class="compat-cat">Desktop &amp; OBS</td>
-              <td><span class="chip" data-tone="info">Planned</span></td>
-              <td class="compat-notes">Currently SnailXR uses direct DRM/KMS per ADR-0010 for reliability and zero portal prompts. An unprivileged PipeWire/Portal fallback is planned for immutable or restricted setups.</td>
+              <td><span class="chip" data-tone="warn">Experimental</span></td>
+              <td class="compat-notes">Implemented as the automatic rootless desktop-capture path (no <code class="inline-code">--with-capture</code> or <code class="inline-code">cap_sys_admin</code> needed). Persists <code class="inline-code">restore_token</code>; force with <code class="inline-code">SNAILXR_CAPTURE_BACKEND=portal</code>.</td>
             </tr>
           </tbody>
         </table>
@@ -304,6 +403,17 @@
         <div class="compat-empty" data-compat-empty hidden>
           <p>No components match the active filters.</p>
           <button class="btn btn-secondary btn-sm" type="button" data-compat-reset>Reset filters</button>
+        </div>
+      </div>
+
+      <div class="callout callout-info" style="margin-top: 1.5rem;">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <line x1="12" y1="16" x2="12" y2="12"/>
+          <line x1="12" y1="8" x2="12.01" y2="8"/>
+        </svg>
+        <div>
+          <strong>Not applicable to SnailXR&rsquo;s streaming architecture:</strong> Wired DisplayPort/HDMI headsets (<strong>PlayStation VR / PSVR2</strong>, <strong>Valve Index</strong>, <strong>Bigscreen Beyond</strong>, <strong>Vive Pro</strong>) have no standalone OS or video decoder; on Linux, use <strong>Monado</strong> / <strong>Envision</strong> / <strong>PSVR2-DriverKit</strong> directly instead. <strong>Apple Vision Pro</strong> (visionOS) does not run Android/OpenXR/Vulkan and would require a separate native client.
         </div>
       </div>
     </section>
