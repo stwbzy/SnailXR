@@ -93,7 +93,7 @@ EOF
 
 cat >"$WORK/openxr_stub.c" <<'EOF'
 #include <string.h>
-int xrNegotiateLoaderRuntimeInterface(const void *info, void *req) { return (info && req) ? 0 : -1; }
+int xrNegotiateLoaderRuntimeInterface(const void *info, void *req) { return (info && req) ? (int)strlen((const char *)info) : -1; }
 EOF
 "$cc" -std=gnu11 -O2 -fPIC -shared "$WORK/openxr_stub.c" -o "$BIN_DIR/libsnail_openxr_provider.so"
 
