@@ -1319,6 +1319,7 @@ struct SettingsLoopback {
     stop_host: std::sync::Arc<std::sync::atomic::AtomicBool>,
     change_abr: std::sync::Arc<std::sync::atomic::AtomicBool>,
     session_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mailbox: crate::LiveVideoMailbox,
 }
 
 impl SettingsLoopback {
@@ -1368,6 +1369,7 @@ impl SettingsLoopback {
         let endpoints = server.endpoints();
         let mailbox = crate::LiveVideoMailbox::default();
         assert!(mailbox.activate_spatial_revision(1));
+        let live = mailbox.clone();
         let ctrl =
             crate::DynamicStreamController::new(SessionId::new(1), 640, 360, 90_000, 8_000_000)
                 .unwrap();
@@ -1411,6 +1413,7 @@ impl SettingsLoopback {
             (applier, stream)
         });
         Self {
+            mailbox: live,
             endpoints,
             server,
             host,
@@ -2667,18 +2670,19 @@ fn desktop_layer_session_sends_stream_control_shards_and_routes_keyframe_request
     assert_eq!(announced.stream, Some(layer_cfg));
 
     // Publish one encoded layer frame and verify a compact VideoShard arrives on stream_id 42.
+    let metadata = FrameMetadata {
+        frame_id: FrameId::new(1),
+        config_revision: 1,
+        source_time: TimestampNs::new(ClockDomain::Pc, 1_000_000),
+        target_display_time: TimestampNs::new(ClockDomain::Headset, 500_000_000),
+        render_pose_time: TimestampNs::new(ClockDomain::Headset, 1_000_000),
+        render_pose: Pose::IDENTITY,
+        reference_space_generation: 1,
+        flags: FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME),
+    };
     let published = desktop.layer_frames().publish(crate::LayerFrame {
         stream_id: layer_cfg.stream_id,
-        metadata: FrameMetadata {
-            frame_id: FrameId::new(1),
-            config_revision: 1,
-            source_time: TimestampNs::new(ClockDomain::Pc, 1_000_000),
-            target_display_time: TimestampNs::new(ClockDomain::Headset, 500_000_000),
-            render_pose_time: TimestampNs::new(ClockDomain::Headset, 1_000_000),
-            render_pose: Pose::IDENTITY,
-            reference_space_generation: 1,
-            flags: FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME),
-        },
+        metadata,
         bytes: vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21],
     });
     assert!(published);
@@ -2699,19 +2703,59 @@ fn desktop_layer_session_sends_stream_control_shards_and_routes_keyframe_request
         }
     }
 
+    // On a narrow network a big keyframe is spread, and asking for another one
+    // meanwhile does nothing.
+    server.mailbox.set_bitrate_limit(Some(8_000_000));
+    let request = |control: &mut TcpControlStream, sequence| {
+        send_versioned(
+            control,
+            version,
+            session_id,
+            Message::KeyframeRequest(KeyframeRequest {
+                sequence: Sequence::new(sequence),
+                stream_id: layer_cfg.stream_id,
+                reason: KeyframeReason::FrameLoss,
+                last_good_frame: FrameId::new(1),
+            }),
+        );
+    };
+    let mut big = metadata;
+    big.frame_id = FrameId::new(2);
+    assert!(desktop.layer_frames().publish(crate::LayerFrame {
+        stream_id: layer_cfg.stream_id,
+        metadata: big,
+        bytes: vec![7; 150_000],
+    }));
+    let mut shards = std::collections::HashSet::new();
+    let mut first = None;
+    loop {
+        let (len, _) = udp.recv_from(&mut rx_buf).unwrap();
+        let env = decode_message(&rx_buf[..len]).unwrap();
+        let Message::VideoShard(pkt) = env.message else {
+            continue;
+        };
+        if pkt.frame_id != FrameId::new(2) {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(Instant::now());
+            request(&mut control, 1);
+        }
+        assert!(shards.insert(pkt.shard_index));
+        if shards.len() == usize::from(pkt.data_shards + pkt.parity_shards) {
+            break;
+        }
+        assert!(desktop.layer_frames().is_busy());
+    }
+    assert!(first.unwrap().elapsed() > Duration::from_millis(120));
+    while desktop.layer_frames().is_busy() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    server.mailbox.set_bitrate_limit(None);
+
     // KeyframeRequest for the layer's stream_id must trigger layer_frames().take_idr_request().
     assert!(!desktop.layer_frames().take_idr_request());
-    send_versioned(
-        &mut control,
-        version,
-        session_id,
-        Message::KeyframeRequest(KeyframeRequest {
-            sequence: Sequence::new(1),
-            stream_id: layer_cfg.stream_id,
-            reason: KeyframeReason::FrameLoss,
-            last_good_frame: FrameId::new(1),
-        }),
-    );
+    request(&mut control, 2);
     let idr_deadline = Instant::now() + Duration::from_secs(1);
     while !desktop.layer_frames().take_idr_request() {
         assert!(

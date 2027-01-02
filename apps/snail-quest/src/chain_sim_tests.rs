@@ -59,7 +59,26 @@ struct Scenario {
     brake: bool,
     protection: Protection,
     encoder: EncoderModel,
+    desktop: Desktop,
 }
+
+/// The video of the desktop window, on the same network: 1080p AV1 at 8 Mbps
+/// (`vq_bench`), opened at [`DESKTOP_OPENED_NS`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Desktop {
+    Closed,
+    /// All of it at once, whatever the brake says.
+    Heedless,
+    /// Under the brake, as `snail-server/src/desktop_layer.rs`.
+    Braked,
+}
+
+const DESKTOP_OPENED_NS: [u64; 2] = [14 * SECOND, 18 * SECOND];
+const DESKTOP_FRAME: usize = 14_000;
+const DESKTOP_KEYFRAME: usize = 320_000;
+const DESKTOP_BRAKED_KEYFRAME: usize = 200_000;
+/// A lost frame is noticed and a keyframe asked for.
+const DESKTOP_REQUEST_NS: u64 = 150 * MS;
 
 /// How the sizes follow the brake (`vq_bench`, Arc A750, 2027-01-01).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +105,8 @@ struct Outcome {
     sent_mbps: f64,
     /// Source to shown, 95 % of the frames.
     p95_ms: u64,
+    /// Packets of the desktop window that were lost.
+    desktop_losses: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -106,6 +127,11 @@ enum Event {
         frame: u64,
         shard: u16,
     },
+    DesktopFrame,
+    DesktopPacket {
+        keyframe: bool,
+    },
+    DesktopLoss,
     Tick,
     Feedback,
     Report {
@@ -337,6 +363,11 @@ fn run(scenario: Scenario) -> Outcome {
         push(&mut events, start_of(frame), Event::StartFrame(frame));
     }
     push(&mut events, 0, Event::Tick);
+    let (mut desktop_keyframe, mut desktop_busy_until) = (false, 0);
+    let (mut desktop_asked_at, mut desktop_losses) = (0, 0_usize);
+    if scenario.desktop != Desktop::Closed {
+        push(&mut events, DESKTOP_OPENED_NS[0], Event::DesktopFrame);
+    }
     push(&mut events, FEEDBACK_NS, Event::Feedback);
 
     while let Some(Reverse((now, _, event))) = events.pop() {
@@ -463,6 +494,49 @@ fn run(scenario: Scenario) -> Outcome {
                     .is_some_and(|(id, at)| last_good < id && now - at < IDR_IN_FLIGHT_NS);
                 force_keyframe |= !in_flight;
             }
+            Event::DesktopFrame => {
+                let limit = brake
+                    .limit_bps()
+                    .filter(|_| scenario.brake && scenario.desktop == Desktop::Braked);
+                let interval = SECOND / limit.map_or(72, |_| 24);
+                push(&mut events, now + interval, Event::DesktopFrame);
+                desktop_keyframe |= DESKTOP_OPENED_NS
+                    .iter()
+                    .any(|at| (*at..at + interval).contains(&now));
+                if now >= desktop_busy_until {
+                    let keyframe = std::mem::take(&mut desktop_keyframe);
+                    let (bytes, spread) = match (keyframe, limit) {
+                        (true, None) => (DESKTOP_KEYFRAME, 4 * MS),
+                        (true, Some(_)) => (DESKTOP_BRAKED_KEYFRAME, 200 * MS),
+                        (false, None) => (DESKTOP_FRAME, MS),
+                        (false, Some(limit)) => {
+                            (DESKTOP_FRAME.min(limit as usize / 5 / 24 / 8), MS)
+                        }
+                    };
+                    let packets = bytes.div_ceil(MAX_VIDEO_SHARD_BYTES) as u64;
+                    if keyframe {
+                        desktop_busy_until = now + spread;
+                    }
+                    for packet in 0..packets {
+                        let at = now + packet * spread / packets;
+                        push(&mut events, at, Event::DesktopPacket { keyframe });
+                    }
+                }
+            }
+            Event::DesktopPacket { keyframe } => {
+                if down.send(now, MAX_VIDEO_SHARD_BYTES + 100).is_none() {
+                    desktop_losses += 1;
+                    let wait = if keyframe { 2 } else { 1 } * DESKTOP_REQUEST_NS;
+                    push(&mut events, now + wait, Event::DesktopLoss);
+                }
+            }
+            Event::DesktopLoss => {
+                // One request for all that was lost together.
+                if now >= desktop_asked_at + DESKTOP_REQUEST_NS {
+                    desktop_asked_at = now;
+                    desktop_keyframe = true;
+                }
+            }
             Event::Tick => {
                 assembler.expire(headset(now)).unwrap();
                 push(&mut events, now + TICK_NS, Event::Tick);
@@ -571,6 +645,7 @@ fn run(scenario: Scenario) -> Outcome {
         keyframes,
         sent_mbps: bytes_after as f64 * 8.0 / 1e6 / after,
         p95_ms: decoder.delays.get(p95).map_or(0, |ns| ns / MS),
+        desktop_losses,
     }
 }
 
@@ -586,6 +661,7 @@ fn benchmark(network: &'static str) -> Scenario {
         brake: true,
         protection: Protection::Xor,
         encoder: EncoderModel::Even,
+        desktop: Desktop::Closed,
     }
 }
 
@@ -730,6 +806,26 @@ fn keyframes_that_fit_end_the_stop_sooner() {
         assert!(narrow.longest_freeze_ms <= 900, "{narrow:?}");
         assert!(narrow.keyframes < slow.keyframes, "{narrow:?} {slow:?}");
     }
+}
+
+/// Opening the desktop window while the network is full stopped the game for
+/// good: its keyframes did not fit either and were sent again and again.
+#[test]
+fn the_desktop_window_does_not_stop_the_game() {
+    let [closed, heedless, braked] =
+        [Desktop::Closed, Desktop::Heedless, Desktop::Braked].map(|desktop| {
+            run(Scenario {
+                desktop,
+                ..slow_game_test(1, EncoderModel::NarrowAv1)
+            })
+        });
+    assert!(heedless.longest_freeze_ms > 5_000, "{heedless:?}");
+    assert!(
+        braked.longest_freeze_ms <= closed.longest_freeze_ms + 50,
+        "{braked:?} {closed:?}"
+    );
+    assert!(braked.freezes <= closed.freezes + 1, "{braked:?}");
+    assert_eq!(braked.desktop_losses, 0);
 }
 
 #[test]

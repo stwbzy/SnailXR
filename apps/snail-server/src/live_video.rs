@@ -480,9 +480,14 @@ impl LiveVideoMailbox {
             .store(limit_bps.unwrap_or(0), Ordering::Release);
     }
 
+    /// See [`Self::set_bitrate_limit`].
+    pub fn bitrate_limit(&self) -> Option<u32> {
+        Some(self.0.bitrate_limit_bps.load(Ordering::Acquire)).filter(|limit| *limit != 0)
+    }
+
     /// The network cannot carry the bitrate asked for.
     pub fn is_limited(&self) -> bool {
-        self.0.bitrate_limit_bps.load(Ordering::Acquire) != 0
+        self.bitrate_limit().is_some()
     }
 
     /// `bitrate_bps`, or less while the network cannot carry it.

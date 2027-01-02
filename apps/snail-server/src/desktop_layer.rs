@@ -15,12 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use snail_codec::AccessUnitDependency;
 use snail_core::{FrameId, TimestampNs};
 use snail_gpu::{CompositorRenderParams, GpuDevice, VaapiCodec, ZeroCopyVideoSession};
 use snail_local_ipc::{PoseUpdate, SystemMonotonicClock};
-use snail_protocol::{CodecId, DesktopLayerConfig, FrameFlags, FrameMetadata, StreamId};
+use snail_protocol::{CodecId, DesktopLayerConfig, FrameFlags, FrameMetadata, Sequence, StreamId};
 use snail_timing::SamplingFilter;
 
 use crate::desktop::DesktopFrame;
@@ -59,6 +60,8 @@ struct Inner {
     replaced: AtomicU64,
     taken: AtomicU64,
     idr_requests: AtomicU64,
+    /// A [`SlowFrame`] is on its way.
+    sending: AtomicBool,
 }
 
 /// Latest-frame slot shared by the frame host (producer) and the network
@@ -105,6 +108,18 @@ impl LayerMailbox {
         frame
     }
 
+    /// A frame is still waiting or being sent: another one would replace it
+    /// or wait behind it.
+    pub fn is_busy(&self) -> bool {
+        self.0.sending.load(Ordering::Acquire)
+            || self
+                .0
+                .latest
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_some()
+    }
+
     /// Drops any unsent frame (the layer stream stopped or changed).
     pub fn clear(&self) {
         self.0
@@ -132,6 +147,88 @@ impl LayerMailbox {
             idr_requests: self.0.idr_requests.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Time to send a keyframe on a narrow network. The headset waits up to 250 ms
+/// for one whose packets keep coming.
+const SLOW_FRAME_TIME: Duration = Duration::from_millis(200);
+/// Frames a second while the network is narrow. Fewer of them, not worse ones:
+/// the desktop is mostly text.
+const NARROW_FPS: u32 = 24;
+/// Part of what the eyes may use that the desktop takes then.
+const NARROW_SHARE: u32 = 5;
+
+/// Encoded datagrams that have not been sent yet.
+pub type HeldPackets = Vec<(Sequence, Vec<u8>)>;
+
+/// A frame that leaves little by little. Keyframes of the desktop weigh up to
+/// 370 kB (1080p AV1), more than the queue of a narrow network: at once they
+/// would be lost, and the frames of the game with them.
+pub struct SlowFrame {
+    stream_id: StreamId,
+    frame_id: FrameId,
+    packets: HeldPackets,
+    next: usize,
+    started: Instant,
+    mailbox: LayerMailbox,
+}
+
+impl SlowFrame {
+    pub fn new(
+        stream_id: StreamId,
+        frame_id: FrameId,
+        packets: HeldPackets,
+        mailbox: LayerMailbox,
+        now: Instant,
+    ) -> Self {
+        mailbox.0.sending.store(true, Ordering::Release);
+        Self {
+            stream_id,
+            frame_id,
+            packets,
+            next: 0,
+            started: now,
+            mailbox,
+        }
+    }
+
+    pub fn stream_id(&self) -> StreamId {
+        self.stream_id
+    }
+
+    pub fn frame_id(&self) -> FrameId {
+        self.frame_id
+    }
+
+    /// The next packet, if its time has come.
+    pub fn due(&mut self, now: Instant) -> Option<(Sequence, &[u8])> {
+        let gone = now.saturating_duration_since(self.started).as_nanos();
+        let due = self.packets.len() as u128 * gone / SLOW_FRAME_TIME.as_nanos();
+        if self.next as u128 > due {
+            return None;
+        }
+        let (sequence, datagram) = self.packets.get(self.next)?;
+        self.next += 1;
+        Some((*sequence, datagram))
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.next == self.packets.len()
+    }
+}
+
+impl Drop for SlowFrame {
+    fn drop(&mut self) {
+        self.mailbox.0.sending.store(false, Ordering::Release);
+    }
+}
+
+/// Rate for the encoder of the desktop, which splits it among `fps` frames a
+/// second, when the eyes may use `limit_bps` and only [`NARROW_FPS`] are sent.
+fn narrow_rate(bitrate_bps: u32, fps: u32, limit_bps: u32) -> u32 {
+    let share = u64::from(limit_bps / NARROW_SHARE);
+    let rate = share * u64::from(fps.max(NARROW_FPS)) / u64::from(NARROW_FPS);
+    bitrate_bps.min(u32::try_from(rate).unwrap_or(u32::MAX))
 }
 
 /// Key identifying one desired [`LayerEncoder`] configuration so async opens
@@ -226,6 +323,8 @@ pub struct LayerEncoder {
     bitrate_kbps: u32,
     next_frame_id: u64,
     keyframe_sent: bool,
+    fps: u32,
+    last_encoded: Option<Instant>,
     pub encoded_frames: u64,
 }
 
@@ -270,6 +369,8 @@ impl LayerEncoder {
             bitrate_kbps,
             next_frame_id: config.initial_frame_id.get(),
             keyframe_sent: false,
+            fps: fps.max(1),
+            last_encoded: None,
             encoded_frames: 0,
         })
     }
@@ -292,6 +393,26 @@ impl LayerEncoder {
             .set_bitrate_bps(bitrate_kbps.saturating_mul(1_000))?;
         self.bitrate_kbps = bitrate_kbps;
         Ok(())
+    }
+
+    /// Follows what the eyes may use while the network is narrow. False when
+    /// the next frame has to wait.
+    pub fn follow_network(&mut self, limit_bps: Option<u32>, now: Instant) -> Result<bool, String> {
+        self.session.set_narrow(limit_bps.is_some());
+        if self.session.supports_rc_bitrate() {
+            let full = self.session.bitrate_bps();
+            let rate = limit_bps.map_or(full, |limit| narrow_rate(full, self.fps, limit));
+            let current = self.session.rc_bitrate_bps();
+            // Every change makes the next frames bigger for a while.
+            if rate.abs_diff(current) > current / 5 || (rate == full && rate != current) {
+                self.session.set_rc_bitrate_bps(rate)?;
+            }
+        }
+        let interval = Duration::from_secs(1) / NARROW_FPS;
+        Ok(limit_bps.is_none()
+            || self
+                .last_encoded
+                .is_none_or(|at| now.saturating_duration_since(at) >= interval))
     }
 
     /// Encodes `frame`. The first frame and every `force_idr` is an IDR.
@@ -334,6 +455,7 @@ impl LayerEncoder {
             }
         };
         self.encoded_frames = self.encoded_frames.saturating_add(1);
+        self.last_encoded = Some(Instant::now());
         // The newest pose freezes while the headset sends no tracking (desktop
         // or zen mode: "user away"), so a deadline taken straight from it goes
         // stale and the headset drops every later frame as late. Map the
@@ -404,6 +526,41 @@ mod tests {
             },
             bytes: vec![1, 2, 3],
         }
+    }
+
+    #[test]
+    fn a_slow_frame_is_spread_and_keeps_the_encoder_waiting() {
+        let mailbox = LayerMailbox::default();
+        let start = Instant::now();
+        let packets = vec![(Sequence::new(0), vec![0]); 200];
+        let (stream, id) = (StreamId::new(9).unwrap(), FrameId::new(1));
+        let mut slow = SlowFrame::new(stream, id, packets, mailbox.clone(), start);
+        let mut most = 0;
+        for ms in 0..SLOW_FRAME_TIME.as_millis() as u64 {
+            let now = start + Duration::from_millis(ms);
+            assert!(mailbox.is_busy() && !slow.is_done());
+            most = most
+                .max(std::iter::from_fn(|| slow.due(now).map(|(_, bytes)| bytes.len())).count());
+        }
+        assert!(most <= 2, "{most} packets at once");
+        while slow.due(start + SLOW_FRAME_TIME).is_some() {}
+        assert!(slow.is_done());
+        drop(slow);
+        assert!(!mailbox.is_busy());
+        mailbox.publish(frame(1, true));
+        assert!(mailbox.is_busy());
+    }
+
+    #[test]
+    fn the_desktop_takes_a_small_part_of_a_narrow_network() {
+        for (bitrate, limit) in [(8, 10), (30, 10), (50, 5), (8, 60)] {
+            let rate = narrow_rate(bitrate * 1_000_000, 72, limit * 1_000_000);
+            let sent = rate / 72 * NARROW_FPS;
+            assert!(sent <= limit * 1_000_000 / NARROW_SHARE, "{sent}");
+            assert!(rate <= bitrate * 1_000_000);
+        }
+        // Wide enough: as asked.
+        assert_eq!(narrow_rate(8_000_000, 72, 60_000_000), 8_000_000);
     }
 
     #[test]

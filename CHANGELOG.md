@@ -29,6 +29,7 @@ Protocol: `v0.33`. Older hosts and headsets keep working, without the changes be
 - **Emergency brake on a narrow network**: it no longer fills the network again every few seconds, and lets go about 3 s after the network recovers.
 - **Muddy sound on a lossy network**: PC audio packets are sent twice while the network loses packets. `SNAILXR_AUDIO_REPEAT=off` turns it off.
 - **Long freezes on a narrow network with AV1**: keyframes now stay small enough to arrive while the emergency brake is on.
+- **Desktop window on a narrow network**: its video now obeys the emergency brake too, so opening it no longer stops the game.
 
 ## [0.4.1] - 2026-12-30
 

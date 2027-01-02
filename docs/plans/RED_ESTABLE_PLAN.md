@@ -294,5 +294,21 @@ Simulador, 5 semillas: la parada más larga pasa de 1,64 a 0,87 s y las imágene
 paradas cortas (8 en vez de 5). En el visor está sin probar. Durante el atasco se verá más borroso.
 - **Probado y descartado:** callar el vídeo hasta vaciar la cola antes de la imagen completa (no mejora); en AV1 el
   driver ignora los límites de QP y el tamaño del búfer (HRD).
-- **Pendiente:** el vídeo de la ventana del escritorio (hasta 8 Mbps) va fuera del freno; en la prueba se abrió dos veces
-  en pleno atasco.
+
+**Prueba en el visor (red4d, 22:57, misma prueba, ventana del escritorio cerrada):** con 20 Mbps, 3 imágenes completas
+pedidas (antes 31), 17 imágenes perdidas en los primeros 2 s y 1 más después, juego a ~37 img/s. El usuario vio 2
+congelamientos leves, la imagen no se quebró y el audio llegó limpio. El vídeo usó 6-13 de los 20 Mbps.
+
+### La ventana del escritorio, bajo el freno
+Su vídeo (1080p AV1, 8 Mbps) iba siempre a tasa fija. Con `vq_bench` y un clip de texto y vídeo, una imagen completa pesa
+287-366 kB, y se manda una cada vez que se abre la ventana: más que la cola de una red de 20 Mbps. El tope del codificador
+apenas la reduce (53-210 kB, muy variable).
+
+Ahora, mientras el freno está puesto: 24 img/s como mucho, una quinta parte de lo que pueden usar los ojos, y cada imagen
+completa repartida en 200 ms (el visor espera hasta 250 ms si siguen llegando sus paquetes). No se codifica otra hasta que
+sale la anterior, y pedir otra mientras tanto no hace nada. Sin freno, todo igual que antes. No cambia el protocolo ni
+la APK.
+
+Simulador (abrir la ventana dos veces con la red llena): parada más larga de 14-16 s antes, 0,87 s ahora, lo mismo que con
+la ventana cerrada. El modelo exagera (un vídeo siempre en marcha en la ventana); en el visor la parada fue de unos 5 s.
+Falta probarlo en el visor.

@@ -3486,8 +3486,16 @@ fn run_frame_host_worker(
                         layer_idr = true;
                     }
                     let pose = latest_pose_in_history(&pose_history);
+                    let limit = mailbox.bitrate_limit();
+                    let may_encode = encoder
+                        .follow_network(limit, Instant::now())
+                        .unwrap_or_else(|error| {
+                            image_errors.report("desktop bitrate", &error);
+                            true
+                        })
+                        && !(limit.is_some() && link.layer_frames().is_busy());
                     if let (true, Some(frame), Some(pose)) =
-                        (layer_dirty || layer_idr, last_desktop, pose)
+                        (may_encode && (layer_dirty || layer_idr), last_desktop, pose)
                     {
                         crate::open_trace::mark("layer_encode", 3);
                         match encoder.encode(&frame, &pose, layer_idr) {

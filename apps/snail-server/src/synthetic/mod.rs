@@ -1398,6 +1398,7 @@ impl M7SyntheticServer {
         let mut streamers_replies: Vec<snail_protocol::StreamersStatus> = Vec::new();
         let mut streamers_sent: Option<(u64, Instant)> = None;
         let mut next_layer_sequence = Sequence::new(0);
+        let mut slow_layer: Option<crate::desktop_layer::SlowFrame> = None;
         let mut layer_keyframe_requests = 0_u64;
         let mut layer_frames_sent = 0_u64;
         let mut virtual_pointer = snail_local_ipc::VirtualPointer::lazy();
@@ -2280,7 +2281,8 @@ impl M7SyntheticServer {
                                     layer_keyframe_requests =
                                         layer_keyframe_requests.saturating_add(1);
                                     crate::open_trace::mark("keyframe_request", 4);
-                                    if let Some(desktop) = &self.desktop {
+                                    // One on its way already answers it.
+                                    if let (None, Some(desktop)) = (&slow_layer, &self.desktop) {
                                         desktop.layer_frames().request_idr();
                                     }
                                 }
@@ -3145,7 +3147,23 @@ impl M7SyntheticServer {
                     // Native desktop layer (v0.10): its frames go out after
                     // the eye frame, as compact shards of the layer stream.
                     if let (true, Some(desktop)) = (layer_session, self.desktop.clone()) {
-                        if let Some(frame) = desktop.layer_frames().take() {
+                        if let Some(mut slow) = slow_layer.take() {
+                            let id = slow.stream_id();
+                            let peer = session.receiver.realtime_peer().filter(|_| {
+                                desktop.layer().is_some_and(|layer| layer.stream_id == id)
+                            });
+                            if let Some(peer) = peer {
+                                let sent =
+                                    self.send_slow_frame(peer, session.session_id, &mut slow)?;
+                                if !sent {
+                                    desktop.layer_frames().request_idr();
+                                } else if slow.is_done() {
+                                    layer_frames_sent = layer_frames_sent.saturating_add(1);
+                                } else {
+                                    slow_layer = Some(slow);
+                                }
+                            }
+                        } else if let Some(frame) = desktop.layer_frames().take() {
                             let current = desktop.layer().is_some_and(|layer| {
                                 layer.stream_id == frame.stream_id
                                     && layer.config_revision == frame.metadata.config_revision
@@ -3159,6 +3177,9 @@ impl M7SyntheticServer {
                                 );
                                 let parity_plan = parity.then(|| fec_policy.plan(reed_solomon));
                                 let stream_id = frame.stream_id;
+                                let slow = run.mailbox.is_limited()
+                                    && frame.metadata.flags.contains(FrameFlags::KEYFRAME);
+                                let mut held = slow.then(Vec::new);
                                 let outcome = self.send_compact_frame(
                                     peer,
                                     session.session_id,
@@ -3174,9 +3195,19 @@ impl M7SyntheticServer {
                                             .layer()
                                             .is_some_and(|layer| layer.stream_id == stream_id)
                                     },
+                                    held.as_mut(),
                                 )?;
                                 next_layer_sequence = outcome.next_sequence;
-                                if outcome.abandoned + outcome.expired + outcome.revoked > 0 {
+                                if let Some(packets) = held {
+                                    slow_layer = Some(crate::desktop_layer::SlowFrame::new(
+                                        stream_id,
+                                        frame.metadata.frame_id,
+                                        packets,
+                                        desktop.layer_frames().clone(),
+                                        Instant::now(),
+                                    ));
+                                } else if outcome.abandoned + outcome.expired + outcome.revoked > 0
+                                {
                                     desktop.layer_frames().request_idr();
                                 } else {
                                     crate::open_trace::mark("layer_sent", 3);
@@ -3971,6 +4002,29 @@ impl M7SyntheticServer {
         }
     }
 
+    /// Sends the packets of `slow` whose time has come. False if one failed.
+    fn send_slow_frame(
+        &mut self,
+        peer: SocketAddr,
+        session_id: SessionId,
+        slow: &mut crate::desktop_layer::SlowFrame,
+    ) -> Result<bool, ServerError> {
+        let frame_id = slow.frame_id();
+        while let Some((sequence, datagram)) = slow.due(Instant::now()) {
+            let now = self.clock.now()?;
+            let deadline = TimestampNs::new(
+                now.domain(),
+                now.as_nanos().saturating_add(LAYER_SEND_DEADLINE_NS),
+            );
+            let outcome =
+                self.send_live_datagram(peer, session_id, frame_id, sequence, deadline, datagram)?;
+            if !matches!(outcome, LiveDatagramOutcome::Sent { .. }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Sends the asked-for shards again, unchanged, if the frame is still held.
     fn resend_for_nack(
         &mut self,
@@ -4125,6 +4179,7 @@ impl M7SyntheticServer {
             parity_plan,
             self.keep_for_nack,
             &|| mailbox.can_send(frame),
+            None,
         )
     }
 
@@ -4143,6 +4198,8 @@ impl M7SyntheticServer {
         parity_plan: Option<ParityPlan>,
         keep_for_nack: bool,
         can_send: &dyn Fn() -> bool,
+        // Takes the datagrams instead of the network.
+        mut held: Option<&mut crate::desktop_layer::HeldPackets>,
     ) -> Result<LiveSendOutcome, ServerError> {
         if keep_for_nack {
             self.nack_ring.begin(stream_id, metadata.frame_id, deadline);
@@ -4181,7 +4238,7 @@ impl M7SyntheticServer {
         let remaining_ns = deadline
             .as_nanos()
             .saturating_sub(self.clock.now()?.as_nanos());
-        let mut pacer = (!self.wired_session)
+        let mut pacer = (!self.wired_session && held.is_none())
             .then(|| {
                 BurstPacer::new(
                     usize::from(total_packets_u16),
@@ -4265,14 +4322,20 @@ impl M7SyntheticServer {
             if keep_for_nack {
                 self.nack_ring.push(seq, &datagram[..encoded_len]);
             }
-            match self.send_live_datagram(
-                peer,
-                session_id,
-                metadata.frame_id,
-                seq,
-                deadline,
-                &datagram[..encoded_len],
-            )? {
+            let outcome = if let Some(held) = held.as_deref_mut() {
+                held.push((seq, datagram[..encoded_len].to_vec()));
+                LiveDatagramOutcome::Sent { retries: 0 }
+            } else {
+                self.send_live_datagram(
+                    peer,
+                    session_id,
+                    metadata.frame_id,
+                    seq,
+                    deadline,
+                    &datagram[..encoded_len],
+                )?
+            };
+            match outcome {
                 LiveDatagramOutcome::Sent { retries } => {
                     sent += 1;
                     would_block_retries += retries;
@@ -4349,14 +4412,20 @@ impl M7SyntheticServer {
                 },
                 &mut datagram,
             )?;
-            match self.send_live_datagram(
-                peer,
-                session_id,
-                metadata.frame_id,
-                parity_seq,
-                deadline,
-                &datagram[..parity_encoded_len],
-            )? {
+            let outcome = if let Some(held) = held.as_deref_mut() {
+                held.push((parity_seq, datagram[..parity_encoded_len].to_vec()));
+                LiveDatagramOutcome::Sent { retries: 0 }
+            } else {
+                self.send_live_datagram(
+                    peer,
+                    session_id,
+                    metadata.frame_id,
+                    parity_seq,
+                    deadline,
+                    &datagram[..parity_encoded_len],
+                )?
+            };
+            match outcome {
                 LiveDatagramOutcome::Sent { retries } => {
                     sent += 1;
                     would_block_retries += retries;
