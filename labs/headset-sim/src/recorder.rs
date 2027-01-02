@@ -176,6 +176,12 @@ impl StreamRecorder {
                 return Ok(());
             }
         }
+        if frame.codec == CodecId::AV1 {
+            // The stream leaves out the temporal delimiter players look for.
+            self.writer
+                .write_all(&[0x12, 0x00])
+                .map_err(|e| e.to_string())?;
+        }
         self.writer
             .write_all(&frame.payload)
             .map_err(|e| format!("write recording frame failed: {e}"))?;

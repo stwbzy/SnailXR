@@ -13,11 +13,10 @@ use snail_protocol::{
     CapabilityFlags, ClientHello, ClockSyncComplete, ClockSyncRequest, CodecId, CodecSet,
     DesktopOverlay, Disconnect, DisconnectReason, EndpointCapabilities, Envelope, FrameFlags,
     Heartbeat, KeyEvent, KeyframeReason, KeyframeRequest, Message, ProtocolVersion, Sequence,
-    SettingEntry,
-    SettingOutcome, SettingsQuery, SettingsUpdate, SourceKind, SourceSelect, StreamContent,
-    StreamId, StreamReady, VideoFeedback, ViewLayout, WireList, DEFAULT_AUDIO_FRAME_SAMPLES,
-    DEFAULT_AUDIO_SAMPLE_RATE_HZ, DISCOVERY_PORT, LAN_DATAGRAM_BYTES, MAX_RELIABLE_MESSAGE_BYTES,
-    SETTINGS_DESKTOP_MINOR, SSW_MINOR,
+    SettingEntry, SettingOutcome, SettingsQuery, SettingsUpdate, SourceKind, SourceSelect,
+    StreamContent, StreamId, StreamReady, VideoFeedback, ViewLayout, WireList,
+    DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE_HZ, DISCOVERY_PORT, LAN_DATAGRAM_BYTES,
+    MAX_RELIABLE_MESSAGE_BYTES, SETTINGS_DESKTOP_MINOR, SSW_MINOR,
 };
 use snail_ssw::SswMode;
 use snail_timing::{
@@ -409,7 +408,9 @@ impl SimReport {
             let _ = writeln!(
                 out,
                 "  v0.9: audio_rx={} mic_tx={} desktop_overlay_tx={}",
-                self.audio_packets_received, self.mic_packets_sent, self.desktop_overlay_updates_sent
+                self.audio_packets_received,
+                self.mic_packets_sent,
+                self.desktop_overlay_updates_sent
             );
         }
         if self.recording_path.is_some() {
@@ -638,6 +639,9 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
     let mut active_config_revision: u32 = 1;
     let mut last_keyframe_req_at: Option<Instant> = None;
     let mut last_good_frame = FrameId::new(0);
+    let mut last_seen_frame = FrameId::new(0);
+    let mut decodable = false;
+    let mut no_recorder = None;
 
     let mut recenter_done = false;
     let mut initial_settings_sent = false;
@@ -1242,7 +1246,11 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
                         );
                     }
                     if let Some(frame) = completed {
-                        last_good_frame = frame.frame_id;
+                        decodable = follows_chain(&frame, decodable, last_seen_frame);
+                        last_seen_frame = frame.frame_id;
+                        if decodable {
+                            last_good_frame = frame.frame_id;
+                        }
                         if cfg.decode_ms > 0 {
                             let start_at = decode_busy_until
                                 .filter(|&t| t > now_instant)
@@ -1259,7 +1267,11 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
                                 clock_mapper.as_ref(),
                                 &clock,
                                 &mut validator,
-                                &mut recorder,
+                                if decodable {
+                                    &mut recorder
+                                } else {
+                                    &mut no_recorder
+                                },
                                 &mut preview,
                                 &mut csv_writer,
                                 &mut ssw_sim,
@@ -1290,7 +1302,11 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
                         );
                     }
                     if let Some(frame) = completed {
-                        last_good_frame = frame.frame_id;
+                        decodable = follows_chain(&frame, decodable, last_seen_frame);
+                        last_seen_frame = frame.frame_id;
+                        if decodable {
+                            last_good_frame = frame.frame_id;
+                        }
                         if cfg.decode_ms > 0 {
                             let start_at = decode_busy_until
                                 .filter(|&t| t > now_instant)
@@ -1307,7 +1323,11 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
                                 clock_mapper.as_ref(),
                                 &clock,
                                 &mut validator,
-                                &mut recorder,
+                                if decodable {
+                                    &mut recorder
+                                } else {
+                                    &mut no_recorder
+                                },
                                 &mut preview,
                                 &mut csv_writer,
                                 &mut ssw_sim,
@@ -1360,8 +1380,8 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
             ) && now_instant >= next_mic
             {
                 let mut pcm = [0u8; DEFAULT_AUDIO_FRAME_SAMPLES as usize * 2];
-                let step =
-                    2.0 * std::f64::consts::PI * f64::from(tone_hz) / f64::from(DEFAULT_AUDIO_SAMPLE_RATE_HZ);
+                let step = 2.0 * std::f64::consts::PI * f64::from(tone_hz)
+                    / f64::from(DEFAULT_AUDIO_SAMPLE_RATE_HZ);
                 for sample_i in 0..usize::from(DEFAULT_AUDIO_FRAME_SAMPLES) {
                     let phase = (mic_sample_index as f64) * step;
                     mic_sample_index = mic_sample_index.wrapping_add(1);
@@ -1420,8 +1440,14 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
                     orientation: [0.0, 0.0, 0.0, 1.0],
                     size: [1.4, 0.7875],
                 });
-                if send_control_message(&mut tcp, negotiated_version, session_id, &open, &mut tx_buf)
-                    .is_ok()
+                if send_control_message(
+                    &mut tcp,
+                    negotiated_version,
+                    session_id,
+                    &open,
+                    &mut tx_buf,
+                )
+                .is_ok()
                 {
                     desktop_overlay_updates_sent = desktop_overlay_updates_sent.saturating_add(1);
                     desktop_overlay_stage = 1;
@@ -1488,8 +1514,14 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
                     orientation: [0.0, 0.0, 0.0, 1.0],
                     size: [1.5, 0.84375],
                 });
-                if send_control_message(&mut tcp, negotiated_version, session_id, &closed, &mut tx_buf)
-                    .is_ok()
+                if send_control_message(
+                    &mut tcp,
+                    negotiated_version,
+                    session_id,
+                    &closed,
+                    &mut tx_buf,
+                )
+                .is_ok()
                 {
                     desktop_overlay_updates_sent = desktop_overlay_updates_sent.saturating_add(1);
                     desktop_overlay_stage = 3;
@@ -1660,6 +1692,14 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
 
     verify_expectations(&report, &cfg.expectations)?;
     Ok(report)
+}
+
+/// Whether a decoder that skips nothing but losses can decode this frame: the
+/// one after a decodable one, or one that starts over or recovers.
+fn follows_chain(frame: &CompletedFrame, decodable: bool, last_seen: FrameId) -> bool {
+    frame.flags.contains(FrameFlags::KEYFRAME)
+        || (last_seen.get() != 0 && frame.flags.contains(FrameFlags::RECOVERY))
+        || (decodable && frame.frame_id.get() == last_seen.get() + 1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1894,7 +1934,8 @@ fn build_capabilities(cfg: &SimConfig) -> EndpointCapabilities {
     if !cfg.disable_fec {
         features = features
             .union(CapabilityFlags::COMPACT_VIDEO_FEC)
-            .union(CapabilityFlags::INTERLEAVED_VIDEO_FEC);
+            .union(CapabilityFlags::INTERLEAVED_VIDEO_FEC)
+            .union(CapabilityFlags::FRAME_RECOVERY_V1);
     }
     if cfg.profile != SimProfile::TrackingOnly {
         features = features.union(CapabilityFlags::SETTINGS_V1);

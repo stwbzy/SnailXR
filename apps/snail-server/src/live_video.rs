@@ -804,7 +804,8 @@ pub(crate) fn admit_with_expected_codec(
         return Err(AdmissionError::SourceChanged);
     }
     let is_keyframe = metadata.flags == FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME);
-    let is_p_frame = metadata.flags == FrameFlags::REFERENCE_FRAME;
+    let is_p_frame = metadata.flags == FrameFlags::REFERENCE_FRAME
+        || metadata.flags == FrameFlags::REFERENCE_FRAME.union(FrameFlags::RECOVERY);
     if Some(frame.codec) != expected_codec
         || metadata.frame_id.get() == 0
         || last_frame.is_some_and(|id| metadata.frame_id <= id)
@@ -1285,6 +1286,20 @@ pub(crate) mod tests {
             ),
             Err(AdmissionError::Invalid)
         );
+        assert_eq!(
+            admit(
+                &p_frame,
+                SessionId::new(7),
+                Some(1),
+                1,
+                Some(FrameId::new(1)),
+                pc(1_002_000_000),
+                4
+            ),
+            Ok(pc(1_015_000_000))
+        );
+        // One that answers a loss goes out like any other.
+        p_frame.metadata.flags = FrameFlags::REFERENCE_FRAME.union(FrameFlags::RECOVERY);
         assert_eq!(
             admit(
                 &p_frame,

@@ -338,3 +338,11 @@ Simulador, 4 semillas, `recovery_table`:
 - Probado: una sola imagen de respuesta para más, y tres ocupan demasiado. La respuesta necesita la misma paciencia que una
   imagen completa al llegar; sin ella salía peor que antes (1,35 s).
 - `SNAILXR_RECOVERY=0` lo apaga, para comparar. En la línea de la red, `recovered=` cuenta las imágenes de respuesta.
+
+**Primera prueba en el visor (red5, 00:10 del 2 de enero): no llegó a actuar.** 24 peticiones y `recovered=0`. El control de
+salida del PC (`admit_with_expected_codec`) no conocía las imágenes de recuperación, las tiraba y pedía una completa. El
+simulador no pasa por ahí. El usuario vio 1 congelamiento fuerte, que también paró la ventana del monitor.
+
+Corregido (red5b, solo cambia el servidor). `headset-sim` ya negocia la recuperación. Con el servidor y el codificador reales,
+AV1, 8 % de pérdidas y 11 s: 24-26 imágenes de recuperación y 2-3 completas (antes 0 y 38). Lo recibido se decodifica entero
+con dav1d, sin errores.
