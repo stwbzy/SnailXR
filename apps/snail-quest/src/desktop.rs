@@ -8,10 +8,11 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use snail_protocol::PointerButtonId;
+use snail_protocol::{PointerButtonId, TextInputAction};
 
 const MAX_PENDING_POINTER_BUTTONS: usize = 32;
 const MAX_PENDING_KEY_EVENTS: usize = 64;
+const MAX_PENDING_TEXT_INPUT_EVENTS: usize = 64;
 
 /// One monitor of the PC.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,6 +69,24 @@ pub(crate) struct DesktopOverlayUpdate {
     pub size: [f32; 2],
 }
 
+/// Remote text-field focus update received from the PC (`TEXT_INPUT_V1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RemoteTextInputState {
+    pub session_id: u32,
+    pub open: bool,
+    pub multiline: bool,
+    pub password: bool,
+    pub text: String,
+}
+
+/// Outgoing edit event from the floating VR keyboard to the PC (`TEXT_INPUT_V1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OutgoingTextInputEvent {
+    pub session_id: u32,
+    pub action: TextInputAction,
+    pub text: String,
+}
+
 #[derive(Debug, Default)]
 struct State {
     view: DesktopView,
@@ -75,6 +94,7 @@ struct State {
     pointer_available: bool,
     overlay_available: bool,
     keyboard_available: bool,
+    text_input_available: bool,
     gamepad_available: bool,
     overlay_visible: bool,
     overlay_source_id: u32,
@@ -85,6 +105,8 @@ struct State {
     pending_buttons: VecDeque<(PointerButtonId, bool)>,
     pending_scroll: [f32; 2],
     pending_keys: VecDeque<(u16, bool)>,
+    remote_text_input: Option<RemoteTextInputState>,
+    pending_text_input_events: VecDeque<OutgoingTextInputEvent>,
     pending_gamepad_realtime: Option<snail_protocol::GamepadState>,
     pending_gamepad_reliable: Option<snail_protocol::GamepadState>,
     /// Layout-select code already requested this session.
@@ -137,6 +159,7 @@ impl DesktopHandle {
             state.pointer_available = false;
             state.overlay_available = false;
             state.keyboard_available = false;
+            state.text_input_available = false;
             state.overlay_visible = false;
             state.overlay_source_id = 0;
             state.session_generation = state.session_generation.wrapping_add(1);
@@ -146,6 +169,8 @@ impl DesktopHandle {
             state.pending_buttons.clear();
             state.pending_scroll = [0.0; 2];
             state.pending_keys.clear();
+            state.remote_text_input = None;
+            state.pending_text_input_events.clear();
             state.pending_gamepad_realtime = None;
             state.pending_gamepad_reliable = None;
             state.gamepad_available = false;
@@ -313,6 +338,62 @@ impl DesktopHandle {
     /// True when the connected PC supports `KEYBOARD_V1`.
     pub(crate) fn keyboard_available(&self) -> bool {
         self.lock().keyboard_available
+    }
+
+    /// Marks whether the current session negotiated `TEXT_INPUT_V1`.
+    pub(crate) fn set_text_input_available(&self, available: bool) {
+        let mut state = self.lock();
+        state.text_input_available = available;
+        if !available {
+            state.remote_text_input = None;
+            state.pending_text_input_events.clear();
+        }
+    }
+
+    /// True when the connected PC supports bidirectional in-VR text input (`TEXT_INPUT_V1`).
+    pub(crate) fn text_input_available(&self) -> bool {
+        self.lock().text_input_available
+    }
+
+    /// Records the latest host text-field focus update for the overlay thread.
+    pub(crate) fn set_remote_text_input(&self, update: RemoteTextInputState) {
+        let mut state = self.lock();
+        if state.text_input_available {
+            state.remote_text_input = Some(update);
+        }
+    }
+
+    /// Takes the newest unread host text-field focus update, if any.
+    pub(crate) fn take_remote_text_input(&self) -> Option<RemoteTextInputState> {
+        self.lock().remote_text_input.take()
+    }
+
+    /// Queues an in-VR text edit event for reliable delivery over TCP.
+    pub(crate) fn push_text_input_event(
+        &self,
+        session_id: u32,
+        action: TextInputAction,
+        text: String,
+    ) {
+        let mut state = self.lock();
+        if !state.text_input_available {
+            return;
+        }
+        if state.pending_text_input_events.len() >= MAX_PENDING_TEXT_INPUT_EVENTS {
+            state.pending_text_input_events.pop_front();
+        }
+        state
+            .pending_text_input_events
+            .push_back(OutgoingTextInputEvent {
+                session_id,
+                action,
+                text,
+            });
+    }
+
+    /// Takes the next queued in-VR text edit event, if any.
+    pub(crate) fn take_text_input_event(&self) -> Option<OutgoingTextInputEvent> {
+        self.lock().pending_text_input_events.pop_front()
     }
 
     /// Marks whether the current session negotiated `GAMEPAD_V1`.

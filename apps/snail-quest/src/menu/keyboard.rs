@@ -40,6 +40,8 @@ pub(crate) enum KeyboardMode {
     #[default]
     Pc,
     VrcChat,
+    /// Direct UTF-8 text input into a focused VR app (`TEXT_INPUT_V1`, e.g. Roblox).
+    AppText,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,6 +185,8 @@ pub(crate) struct KeyboardVisualState {
     pub glass_blur: bool,
     pub language: Language,
     pub chat_buffer: String,
+    /// True when the active `AppText` field is a password and must mask the preview bar.
+    pub password_masked: bool,
     pub hovered_top: [Option<KeyboardTopAction>; 2],
     /// Dwell typing ("point to type") is on.
     pub dwell: bool,
@@ -215,6 +219,8 @@ pub(crate) struct KeyboardFrameOutput {
     pub top_action: Option<KeyboardTopAction>,
     pub chatbox_send: Option<String>,
     pub chatbox_typing: Option<bool>,
+    /// Live UTF-8 text edit actions emitted in [`KeyboardMode::AppText`] (`TEXT_INPUT_V1`).
+    pub text_input_events: Vec<(u32, snail_protocol::TextInputAction, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -665,7 +671,7 @@ pub(crate) fn top_bar_buttons(mode: KeyboardMode) -> Vec<(Rect, KeyboardTopActio
             KeyboardTopAction::ToggleCompact,
         ),
     ];
-    if mode == KeyboardMode::VrcChat {
+    if matches!(mode, KeyboardMode::VrcChat | KeyboardMode::AppText) {
         out.push((
             Rect::new(920.0, 29.0, 102.0, 42.0),
             KeyboardTopAction::ChatClear,
@@ -917,9 +923,14 @@ pub(crate) struct KeyboardState {
     glass_blur: bool,
     ui_language: Language,
     chat_buffer: String,
-    /// Accent typed in VRC Chat mode, waiting for its letter.
+    /// Accent typed in VRC Chat or AppText mode, waiting for its letter.
     chat_dead: Option<&'static str>,
     typing_notified: bool,
+    /// Active `TEXT_INPUT_V1` focus session metadata when in `AppText` mode.
+    app_text_session_id: u32,
+    app_text_multiline: bool,
+    app_text_password: bool,
+    mode_before_app_text: KeyboardMode,
     dwell_enabled: bool,
     /// Rest time before a normal key fires; careful keys take ~2.8x as long.
     dwell_delay_s: f32,
@@ -948,6 +959,10 @@ impl KeyboardState {
             chat_buffer: String::new(),
             chat_dead: None,
             typing_notified: false,
+            app_text_session_id: 0,
+            app_text_multiline: false,
+            app_text_password: false,
+            mode_before_app_text: KeyboardMode::Pc,
             dwell_enabled: false,
             dwell_delay_s: DWELL_DELAY_S,
         }
@@ -1050,6 +1065,60 @@ impl KeyboardState {
         self.glass_blur = glass_blur;
     }
 
+    /// Enters direct UTF-8 in-VR text input mode (`TEXT_INPUT_V1`) for a
+    /// focused app field (such as Roblox Search, Login, or Chat).
+    pub(crate) fn begin_app_text(
+        &mut self,
+        session_id: u32,
+        multiline: bool,
+        password: bool,
+        initial_text: String,
+    ) {
+        if self.mode != KeyboardMode::AppText {
+            self.mode_before_app_text = self.mode;
+        }
+        self.mode = KeyboardMode::AppText;
+        self.app_text_session_id = session_id;
+        self.app_text_multiline = multiline;
+        self.app_text_password = password;
+        self.chat_dead = None;
+        self.latched_mod_codes = [None; 4];
+        self.mods_in_use = 0;
+        self.chat_buffer = if password {
+            String::new()
+        } else {
+            initial_text
+        };
+    }
+
+    /// Updates the preview buffer when the host app mutates the focused text.
+    pub(crate) fn sync_app_text(&mut self, session_id: u32, text: String) {
+        if self.mode == KeyboardMode::AppText
+            && self.app_text_session_id == session_id
+            && !self.app_text_password
+        {
+            self.chat_buffer = text;
+        }
+    }
+
+    /// Leaves direct in-VR text input mode and restores the previous keyboard mode.
+    pub(crate) fn end_app_text(&mut self) {
+        if self.mode == KeyboardMode::AppText {
+            self.mode = self.mode_before_app_text;
+            self.chat_dead = None;
+            self.chat_buffer.clear();
+        }
+        self.app_text_session_id = 0;
+        self.app_text_multiline = false;
+        self.app_text_password = false;
+    }
+
+    /// Active `TEXT_INPUT_V1` session id, if currently in `AppText` mode.
+    pub(crate) fn app_text_session(&self) -> Option<u32> {
+        (self.mode == KeyboardMode::AppText && self.app_text_session_id != 0)
+            .then_some(self.app_text_session_id)
+    }
+
     #[cfg(test)]
     pub(crate) fn mode(&self) -> KeyboardMode {
         self.mode
@@ -1079,6 +1148,7 @@ impl KeyboardState {
             glass_blur: self.glass_blur,
             language: self.ui_language,
             chat_buffer: self.chat_buffer.clone(),
+            password_masked: self.mode == KeyboardMode::AppText && self.app_text_password,
             hovered_top: [self.hands[0].hovered_top, self.hands[1].hovered_top],
             dwell: self.dwell_enabled,
             dwell_key: [self.dwell_ring_key(0), self.dwell_ring_key(1)],
@@ -1245,6 +1315,7 @@ impl KeyboardState {
             out.top_action = out.top_action.or(second.top_action);
             out.chatbox_send = out.chatbox_send.or(second.chatbox_send);
             out.chatbox_typing = second.chatbox_typing.or(out.chatbox_typing);
+            out.text_input_events.extend(second.text_input_events);
         }
         out
     }
@@ -1329,29 +1400,53 @@ impl KeyboardState {
                     KeyboardTopAction::ChatClear => {
                         self.chat_dead = None;
                         self.chat_buffer.clear();
-                        if self.typing_notified {
+                        if self.mode == KeyboardMode::AppText {
+                            out.text_input_events.push((
+                                self.app_text_session_id,
+                                snail_protocol::TextInputAction::Clear,
+                                String::new(),
+                            ));
+                        } else if self.typing_notified {
                             self.typing_notified = false;
                             out.chatbox_typing = Some(false);
                         }
                     }
                     KeyboardTopAction::ChatSend => {
                         self.chat_dead = None;
-                        if !self.chat_buffer.is_empty() {
-                            out.chatbox_send = Some(std::mem::take(&mut self.chat_buffer));
-                        }
-                        if self.typing_notified {
-                            self.typing_notified = false;
-                            out.chatbox_typing = Some(false);
+                        if self.mode == KeyboardMode::AppText {
+                            out.text_input_events.push((
+                                self.app_text_session_id,
+                                snail_protocol::TextInputAction::Submit,
+                                String::new(),
+                            ));
+                            self.chat_buffer.clear();
+                            out.hide_requested = true;
+                        } else {
+                            if !self.chat_buffer.is_empty() {
+                                out.chatbox_send = Some(std::mem::take(&mut self.chat_buffer));
+                            }
+                            if self.typing_notified {
+                                self.typing_notified = false;
+                                out.chatbox_typing = Some(false);
+                            }
                         }
                     }
                 }
                 return out;
             }
             if let Some(idx) = hovered {
-                if self.mode == KeyboardMode::VrcChat {
+                if matches!(self.mode, KeyboardMode::VrcChat | KeyboardMode::AppText) {
+                    let is_app_text = self.mode == KeyboardMode::AppText;
                     match effective_key_kind(&self.layout[idx], self.full_layout, self.layout_lang)
                     {
                         KeyKind::Hide => {
+                            if is_app_text {
+                                out.text_input_events.push((
+                                    self.app_text_session_id,
+                                    snail_protocol::TextInputAction::Dismiss,
+                                    String::new(),
+                                ));
+                            }
                             out.hide_requested = true;
                             out.key_pressed_haptic = true;
                         }
@@ -1375,22 +1470,64 @@ impl KeyboardState {
                             let shift_active = self.latched_mod_codes[0].is_some();
                             let letters_upper = shift_active ^ self.caps_lock;
                             let altgr = self.altgr_latched();
-                            if code == KEY_BACKSPACE {
+                            if code == KEY_ESC && is_app_text {
+                                self.chat_dead = None;
+                                out.text_input_events.push((
+                                    self.app_text_session_id,
+                                    snail_protocol::TextInputAction::Dismiss,
+                                    String::new(),
+                                ));
+                                out.hide_requested = true;
+                            } else if code == KEY_BACKSPACE {
                                 if self.chat_dead.take().is_none() {
                                     self.chat_buffer.pop();
+                                    if is_app_text {
+                                        out.text_input_events.push((
+                                            self.app_text_session_id,
+                                            snail_protocol::TextInputAction::Backspace,
+                                            String::new(),
+                                        ));
+                                    }
                                 }
-                                if self.chat_buffer.is_empty() && self.typing_notified {
+                                if !is_app_text
+                                    && self.chat_buffer.is_empty()
+                                    && self.typing_notified
+                                {
                                     self.typing_notified = false;
                                     out.chatbox_typing = Some(false);
                                 }
                             } else if code == KEY_ENTER {
                                 self.chat_dead = None;
-                                if !self.chat_buffer.is_empty() {
-                                    out.chatbox_send = Some(std::mem::take(&mut self.chat_buffer));
-                                }
-                                if self.typing_notified {
-                                    self.typing_notified = false;
-                                    out.chatbox_typing = Some(false);
+                                if is_app_text {
+                                    if self.app_text_multiline {
+                                        if self.chat_buffer.len()
+                                            < snail_protocol::MAX_TEXT_INPUT_BYTES
+                                        {
+                                            self.chat_buffer.push('\n');
+                                        }
+                                        out.text_input_events.push((
+                                            self.app_text_session_id,
+                                            snail_protocol::TextInputAction::Insert,
+                                            "\n".to_owned(),
+                                        ));
+                                    } else {
+                                        out.text_input_events.push((
+                                            self.app_text_session_id,
+                                            snail_protocol::TextInputAction::Submit,
+                                            String::new(),
+                                        ));
+                                        self.chat_buffer.clear();
+                                        out.hide_requested = true;
+                                    }
+                                } else {
+                                    if !self.chat_buffer.is_empty() {
+                                        out.chatbox_send =
+                                            Some(std::mem::take(&mut self.chat_buffer));
+                                    }
+                                    if self.typing_notified {
+                                        self.typing_notified = false;
+                                        out.chatbox_typing = Some(false);
+                                    }
                                 }
                             } else if let Some(ch_str) = chatbox_char_for_key(
                                 &self.layout[idx],
@@ -1403,10 +1540,24 @@ impl KeyboardState {
                                     && self.chat_dead.is_none()
                                 {
                                     self.chat_dead = Some(ch_str);
+                                } else if is_app_text {
+                                    let inserted = self.compose_chat(ch_str);
+                                    if !inserted.is_empty() {
+                                        if self.chat_buffer.len() + inserted.len()
+                                            <= snail_protocol::MAX_TEXT_INPUT_BYTES
+                                        {
+                                            self.chat_buffer.push_str(&inserted);
+                                        }
+                                        out.text_input_events.push((
+                                            self.app_text_session_id,
+                                            snail_protocol::TextInputAction::Insert,
+                                            inserted,
+                                        ));
+                                    }
                                 } else {
                                     self.push_chat(ch_str);
                                 }
-                                if !self.typing_notified {
+                                if !is_app_text && !self.typing_notified {
                                     self.typing_notified = true;
                                     out.chatbox_typing = Some(true);
                                 }
@@ -1466,17 +1617,22 @@ impl KeyboardState {
         out
     }
 
-    /// Appends to the chatbox, applying a pending accent: accent + vowel
-    /// composes, accent + space is the bare accent.
-    fn push_chat(&mut self, text: &str) {
-        let full = match self.chat_dead.take() {
+    /// Composes `text` with any pending dead-key accent.
+    fn compose_chat(&mut self, text: &str) -> String {
+        match self.chat_dead.take() {
             None => text.to_owned(),
             Some(accent) => match compose(accent, text) {
                 Some(composed) => composed.to_owned(),
                 None if text == " " => accent.to_owned(),
                 None => format!("{accent}{text}"),
             },
-        };
+        }
+    }
+
+    /// Appends to the chatbox, applying a pending accent: accent + vowel
+    /// composes, accent + space is the bare accent.
+    fn push_chat(&mut self, text: &str) {
+        let full = self.compose_chat(text);
         if self.chat_buffer.len() + full.len() <= snail_protocol::MAX_CHATBOX_BYTES {
             self.chat_buffer.push_str(&full);
         }
@@ -1949,12 +2105,16 @@ impl KeyboardPainter {
             );
         }
 
-        if state.mode == KeyboardMode::VrcChat {
+        if matches!(state.mode, KeyboardMode::VrcChat | KeyboardMode::AppText) {
             let box_rect = Rect::new(406.0, 12.0, 758.0, 44.0);
             paint_pool(&mut self.canvas, &self.theme, box_rect, 16.0);
             let char_count = state.chat_buffer.chars().count();
-            let count_str = format!("{char_count}/144");
-            let count_color = if char_count >= 128 {
+            let count_str = if state.mode == KeyboardMode::AppText {
+                "VR".to_owned()
+            } else {
+                format!("{char_count}/144")
+            };
+            let count_color = if state.mode == KeyboardMode::VrcChat && char_count >= 128 {
                 self.theme.warning
             } else {
                 self.theme.text_dim
@@ -1972,6 +2132,8 @@ impl KeyboardPainter {
                     TextId::ChatboxPlaceholder.text(state.language).to_owned(),
                     self.theme.text_dim,
                 )
+            } else if state.password_masked {
+                ("*".repeat(char_count), self.theme.text)
             } else {
                 (sanitize_latin1(&state.chat_buffer), self.theme.text)
             };
@@ -3051,5 +3213,52 @@ mod tests {
             }));
             assert_ne!(off, on);
         }
+    }
+
+    #[test]
+    fn app_text_mode_streams_live_utf8_backspace_submit_and_masks_passwords() {
+        use snail_protocol::TextInputAction;
+
+        let mut kb = KeyboardState::new();
+        kb.set_keyboard_layout(KeyboardLayout::Es);
+        kb.begin_app_text(11, false, false, "hi".into());
+        assert_eq!(kb.mode(), KeyboardMode::AppText);
+        assert_eq!(kb.visual_state().chat_buffer, "hi");
+        assert!(!kb.visual_state().password_masked);
+
+        let a = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_A)));
+        let bs = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_BACKSPACE)));
+        let enter = key_center(&kb, |k| matches!(k.kind, KeyKind::Normal(KEY_ENTER)));
+
+        let out = kb.update(1, Some(a), true);
+        kb.update(1, Some(a), false);
+        assert_eq!(
+            out.text_input_events,
+            vec![(11, TextInputAction::Insert, "a".to_owned())]
+        );
+        assert_eq!(kb.visual_state().chat_buffer, "hia");
+
+        let out = kb.update(1, Some(bs), true);
+        kb.update(1, Some(bs), false);
+        assert_eq!(
+            out.text_input_events,
+            vec![(11, TextInputAction::Backspace, String::new())]
+        );
+        assert_eq!(kb.visual_state().chat_buffer, "hi");
+
+        let out = kb.update(1, Some(enter), true);
+        kb.update(1, Some(enter), false);
+        assert_eq!(
+            out.text_input_events,
+            vec![(11, TextInputAction::Submit, String::new())]
+        );
+        assert!(out.hide_requested);
+
+        // Password mode masks preview and ignores initial text.
+        kb.begin_app_text(12, false, true, "secret".into());
+        assert!(kb.visual_state().password_masked);
+        assert!(kb.visual_state().chat_buffer.is_empty());
+        kb.end_app_text();
+        assert_eq!(kb.mode(), KeyboardMode::Pc);
     }
 }

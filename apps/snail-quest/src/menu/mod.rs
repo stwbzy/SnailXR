@@ -246,7 +246,9 @@ pub(crate) struct MenuOverlay {
     desktop_mode: bool,
     /// The screen was closed when desktop mode started, so leaving closes it.
     desktop_mode_opened_screen: bool,
+    /// Zen mode (sky/sea/room) enabled via Headset settings (`zen_enabled`).
     zen: zen::Zen,
+    zen_enabled: bool,
     zen_state: ZenSync,
     /// A laser rests on the zen bubble (set while pointing, used by `frame_zen`).
     zen_hovered: bool,
@@ -401,6 +403,14 @@ pub(crate) struct MenuOverlay {
     last_keyboard_visual: Option<keyboard::KeyboardVisualState>,
     last_keyboard_bubble_visual: Option<keyboard::KeyboardBubbleVisualState>,
     bubble_hovered_hand: [bool; 2],
+    /// Standalone floating in-VR keyboard shown over games without the desktop screen (`TEXT_INPUT_V1`).
+    standalone_keyboard: bool,
+    standalone_keyboard_pose: RigidPose,
+    standalone_keyboard_size: [f32; 2],
+    standalone_keyboard_generation: Option<ReferenceSpaceGeneration>,
+    standalone_keyboard_grab: Option<VrDesktopGrab>,
+    /// Active remote `TEXT_INPUT_V1` focus session id, if any.
+    remote_text_session: Option<u32>,
     /// Independent per-hand trigger latches for two-handed typing and bubble taps.
     hand_triggers: [TriggerLatch; 2],
     /// Tracks transitions out of standalone desktop mode into VR apps.
@@ -698,6 +708,15 @@ impl KeyboardAnchor {
         }
     }
 
+    fn standalone(pose: RigidPose, size: [f32; 2]) -> Self {
+        Self {
+            kbd_pose: pose,
+            kbd_size: size,
+            bubble_pose: pose,
+            bubble_diameter: 0.0,
+        }
+    }
+
     fn rendered_keyboard(
         &self,
         k: keyboard_presence::KeyboardVisualTransform,
@@ -941,6 +960,7 @@ impl MenuOverlay {
             desktop_mode: false,
             desktop_mode_opened_screen: false,
             zen: zen::Zen::new(setup.settings.zen.scene, setup.settings.zen.ambient),
+            zen_enabled: setup.settings.zen.enabled,
             passthrough: setup.settings.passthrough,
             room_mix: room_mix::RoomMix::default(),
             room_available: false,
@@ -1063,6 +1083,12 @@ impl MenuOverlay {
             last_keyboard_visual: None,
             last_keyboard_bubble_visual: None,
             bubble_hovered_hand: [false; 2],
+            standalone_keyboard: false,
+            standalone_keyboard_pose: RigidPose::IDENTITY,
+            standalone_keyboard_size: [0.78, 0.78 / keyboard::KEYBOARD_ASPECT],
+            standalone_keyboard_generation: None,
+            standalone_keyboard_grab: None,
+            remote_text_session: None,
             hand_triggers: [TriggerLatch::default(); 2],
             was_standalone_desktop: false,
             aim_filter: DesktopAimFilter::default(),
@@ -3298,6 +3324,9 @@ impl MenuOverlay {
             for (key, pressed) in result.events {
                 desktop.push_key_event(key, pressed);
             }
+            for (session_id, action, text) in result.text_input_events {
+                desktop.push_text_input_event(session_id, action, text);
+            }
         }
         if let Some(ex) = &self.overlay_ex {
             if let Some(typing) = result.chatbox_typing {
@@ -3405,15 +3434,16 @@ impl MenuOverlay {
         self.vr_desktop_generation = Some(input.reference_space_generation);
     }
 
-    /// The zen bubble hangs beside the screen while desktop mode is on.
+    /// The zen bubble hangs at the top-right beside the screen while desktop
+    /// mode and zen mode are enabled.
     fn zen_bubble_visible(&self) -> bool {
-        self.desktop_mode && self.vr_desktop_open
+        self.zen_enabled && self.desktop_mode && self.vr_desktop_open
     }
 
     /// Steps zen mode and the backdrop: fades, the sky and its scenery, the
     /// bubble look, the ambient sound and the rest of the PC game behind it.
     fn frame_zen(&mut self, dt: f32, input: &OverlayFrameInput, output: &mut OverlayFrameOutput) {
-        if self.zen.is_active() && (!self.desktop_mode || self.open) {
+        if self.zen.is_active() && (!self.zen_enabled || !self.desktop_mode || self.open) {
             self.zen.leave();
         }
         let hovered = std::mem::take(&mut self.zen_hovered);
@@ -3528,6 +3558,8 @@ impl MenuOverlay {
     }
 
     fn open_vr_desktop(&mut self, input: &OverlayFrameInput, output: &mut OverlayFrameOutput) {
+        self.standalone_keyboard = false;
+        self.standalone_keyboard_grab = None;
         self.vr_desktop_open = true;
         self.vr_desktop_grab = None;
         self.vr_desktop_session_gen = self.desktop.as_ref().map(|d| d.session_generation());
@@ -3780,7 +3812,7 @@ impl MenuOverlay {
             || self.click.is_engaged();
         let frame = self.dock.step(
             workspace_dock::DockInput {
-                available: !cards.is_empty() && !self.zen.is_active(),
+                available: !cards.is_empty(),
                 suppressed: mouse_held || self.vr_desktop_grab.is_some(),
                 dwell_enabled: self.workspace_dock_dwell,
                 wake,
@@ -4403,6 +4435,160 @@ impl MenuOverlay {
             size: [w_m, h_m],
             corner_radius_m,
             opacity: 1.0,
+        }
+    }
+
+    fn place_standalone_keyboard(&mut self, input: &OverlayFrameInput) {
+        let head = input.head.unwrap_or(RigidPose::IDENTITY);
+        let (pose, size) = geometry::standalone_keyboard_in_gaze(head, keyboard::KEYBOARD_ASPECT);
+        self.standalone_keyboard_pose = pose;
+        self.standalone_keyboard_size = size;
+        self.standalone_keyboard_generation = Some(input.reference_space_generation);
+    }
+
+    fn open_standalone_keyboard(&mut self, input: &OverlayFrameInput, now_s: f64) {
+        let was_open = self.standalone_keyboard;
+        self.standalone_keyboard = true;
+        self.standalone_keyboard_grab = None;
+        if !was_open
+            || self.standalone_keyboard_generation != Some(input.reference_space_generation)
+        {
+            self.place_standalone_keyboard(input);
+        }
+        self.keyboard_presence.show(now_s);
+        self.sync_keyboard_visual();
+    }
+
+    fn close_standalone_keyboard(&mut self, emit_dismiss: bool) {
+        if emit_dismiss {
+            if let (Some(session_id), Some(desktop)) =
+                (self.keyboard.app_text_session(), &self.desktop)
+            {
+                desktop.push_text_input_event(
+                    session_id,
+                    snail_protocol::TextInputAction::Dismiss,
+                    String::new(),
+                );
+            }
+        }
+        self.standalone_keyboard = false;
+        self.standalone_keyboard_grab = None;
+        self.begin_hide_keyboard();
+    }
+
+    /// Emits only the `KEYBOARD` quad (plus optional glass blur) for the
+    /// standalone floating VR keyboard, without leaving a collapsed orb behind.
+    fn push_standalone_keyboard_quad(
+        anchor: KeyboardAnchor,
+        presence: PresenceFrame,
+        glass_blur: bool,
+        output: &mut OverlayFrameOutput,
+    ) {
+        if let Some(k) = presence.keyboard {
+            if k.opacity > 0.0 {
+                let (pose, size) = anchor.rendered_keyboard(k);
+                output
+                    .quads
+                    .push(OverlayQuad::new(KEYBOARD, pose, size).with_opacity(k.opacity));
+                if glass_blur {
+                    let q = Self::subrect_blur_quad(
+                        pose,
+                        size,
+                        (keyboard::KEYBOARD_WIDTH, keyboard::KEYBOARD_HEIGHT),
+                        keyboard::WINDOW_RECT,
+                        36.0,
+                    )
+                    .with_opacity(k.opacity);
+                    if output.glass_blur_quads.len() < MAX_GLASS_BLUR_QUADS {
+                        output.glass_blur_quads.push(q);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two-handed laser interaction for the standalone floating VR keyboard.
+    fn point_standalone_keyboard(
+        &mut self,
+        input: &OverlayFrameInput,
+        anchor: KeyboardAnchor,
+        presence: PresenceFrame,
+        hits: [Option<(geometry::QuadHit, [f32; 2])>; 2],
+        dt: f32,
+        output: &mut OverlayFrameOutput,
+    ) {
+        let mut beams: [Option<OverlayQuad>; 2] = [None, None];
+        let mut cursors: [Option<OverlayQuad>; 2] = [None, None];
+        let eye = input.head.map_or([0.0; 3], |head| head.position);
+
+        let mut trigger_state = [(false, false); 2];
+        for hand in [LEFT, RIGHT] {
+            if input.focused && input.aim[hand].is_some() {
+                let raw = input.inputs[hand].map_or(0.0, |c| c.trigger);
+                trigger_state[hand] = self.hand_triggers[hand].update(raw);
+            } else {
+                self.hand_triggers[hand].reset();
+            }
+        }
+
+        if presence.accepts_keyboard_input {
+            let kbd_normal = geometry::rotate(anchor.kbd_pose.orientation, [0.0, 0.0, 1.0]);
+            let mut hide_triggered = false;
+            for hand in [LEFT, RIGHT] {
+                let entry_blocked = self.vr_entry_blocked_mask[hand];
+                let (pressed, _) = trigger_state[hand];
+                let trigger_now = pressed && (entry_blocked & ENTRY_MASK_TRIGGER == 0);
+                if let Some((hit, pixel)) = hits[hand] {
+                    if let Some(aim) = input.aim[hand] {
+                        if let Some((pose, length)) =
+                            geometry::beam_pose(aim.position, hit.point, eye)
+                        {
+                            beams[hand] = Some(OverlayQuad::new(BEAM, pose, [BEAM_WIDTH, length]));
+                        }
+                        cursors[hand] = Some(OverlayQuad::new(
+                            CURSOR,
+                            RigidPose {
+                                position: geometry::add(
+                                    hit.point,
+                                    geometry::scale(kbd_normal, CURSOR_LIFT),
+                                ),
+                                orientation: anchor.kbd_pose.orientation,
+                            },
+                            [CURSOR_SIZE; 2],
+                        ));
+                    }
+                    if !hide_triggered {
+                        hide_triggered =
+                            self.step_keyboard(hand, Some(pixel), trigger_now, dt, output);
+                    }
+                } else if !hide_triggered {
+                    let tracked_trigger = if input.focused && input.aim[hand].is_some() {
+                        trigger_now
+                    } else {
+                        false
+                    };
+                    self.step_keyboard(hand, None, tracked_trigger, dt, output);
+                }
+            }
+            if !hide_triggered {
+                self.sync_keyboard_visual();
+            }
+        }
+
+        for hand in [LEFT, RIGHT] {
+            let (beam_layer, cursor_layer) = if hand == LEFT {
+                (BEAM, CURSOR)
+            } else {
+                (BEAM_2, CURSOR_2)
+            };
+            if let Some(mut beam) = beams[hand] {
+                beam.layer = beam_layer;
+                output.quads.push(beam);
+            }
+            if let Some(mut cursor) = cursors[hand] {
+                cursor.layer = cursor_layer;
+                output.quads.push(cursor);
+            }
         }
     }
 

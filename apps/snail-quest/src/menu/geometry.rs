@@ -136,6 +136,31 @@ pub(crate) fn keyboard_below_quad(
     )
 }
 
+/// Floating standalone VR keyboard positioned comfortably below gaze without
+/// requiring a desktop monitor quad above it (`TEXT_INPUT_V1`).
+pub(crate) fn standalone_keyboard_in_gaze(
+    head: RigidPose,
+    keyboard_aspect: f32,
+) -> (RigidPose, [f32; 2]) {
+    const WIDTH_M: f32 = 0.78;
+    const DISTANCE_M: f32 = 0.88;
+    const DROP_M: f32 = 0.24;
+
+    let base = place_in_gaze(head, DISTANCE_M, DROP_M);
+    let orientation = normalize_quat(mul_quat(
+        base.orientation,
+        pitch_rotation(-KEYBOARD_TILT_RAD),
+    ));
+    let height = WIDTH_M / keyboard_aspect.max(0.5);
+    (
+        RigidPose {
+            position: base.position,
+            orientation,
+        },
+        [WIDTH_M, height],
+    )
+}
+
 /// Anchors the single bottom keyboard orb/pill centered directly below a flat
 /// screen quad, returning `(pose, orb_diameter_m)`.
 pub(crate) fn keyboard_bubble_below_quad(

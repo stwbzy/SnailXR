@@ -2219,3 +2219,13 @@ fn games_on_connect_has_a_switch() {
     assert!(done.iter().any(|a| a.games_on_connect_changed));
     assert!(!menu.model.games_on_connect);
 }
+
+#[test]
+fn zen_mode_has_a_switch_in_headset_settings() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Settings, 5);
+    assert!(menu.model.zen_enabled);
+    let done = menu.click(menu.switch(RowId::ZenMode));
+    assert!(done.iter().any(|a| a.zen_enabled_changed));
+    assert!(!menu.model.zen_enabled);
+}

@@ -556,6 +556,8 @@ pub(crate) struct MenuModel {
     pub gamepad_mode: bool,
     /// «Drag space» switch (Quest-local).
     pub space_drag: bool,
+    /// «Zen mode» switch (Quest-local): gates single right-stick tap entering zen/desktop mode.
+    pub zen_enabled: bool,
     /// Dwell typing on the virtual keyboard.
     pub keyboard_dwell: bool,
     /// Dwell rest time in milliseconds.
@@ -707,6 +709,7 @@ impl Default for MenuModel {
             workspace_dock_dwell: false,
             gamepad_mode: false,
             space_drag: true,
+            zen_enabled: true,
             keyboard_dwell: false,
             keyboard_dwell_ms: crate::settings::KEYBOARD_DWELL_MS_DEFAULT,
             arpa: None,
@@ -860,6 +863,8 @@ pub(crate) struct ScreenActions {
     /// Sleep mode: what it does changed, start or end it, and the alarm.
     pub sleep_changed: bool,
     pub sleep_toggle: bool,
+    /// «Zen mode» switch changed in Headset settings.
+    pub zen_enabled_changed: bool,
     pub alarm_snooze: bool,
     pub alarm_dismiss: bool,
     pub alarm_test: bool,

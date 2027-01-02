@@ -176,13 +176,13 @@ pub(crate) enum RowId {
     Mirror,
     MirrorSize,
     MirrorView,
-    MirrorStatus,
     // Settings
     MenuHold,
     Language,
     Safeguards,
     SpaceDrag,
     SleepMode,
+    ZenMode,
     Alarm,
     SleepBrightness,
     SleepFps,
@@ -548,7 +548,7 @@ pub(crate) fn pages(model: &MenuModel, state: &ArpaState, section: Section) -> V
                     R::GamesOnConnect,
                     R::Safeguards,
                     R::SpaceDrag,
-                    R::MirrorStatus,
+                    R::ZenMode,
                     R::Version,
                 ],
             ),
@@ -1716,22 +1716,6 @@ impl RowId {
                 T::ArpaMirrorViewSub,
                 T::ArpaMirrorViewHelp,
             ),
-            Self::MirrorStatus => {
-                let status = remote.settings.streamers.status;
-                let on = remote.bool(SettingId::MIRROR_ENABLED) == Some(true);
-                let connected = status.is_some_and(|s| {
-                    s.flags
-                        .contains(snail_protocol::StreamersFlags::OBS_CONNECTED)
-                });
-                let fps = status.map_or(0, |status| status.mirror_fps_x10 / 10);
-                let (value, sub) = match (on, connected) {
-                    (false, _) => (tr(T::ArpaOff), T::MirrorOffStatus),
-                    (true, false) => ("-".to_owned(), T::MirrorWaiting),
-                    (true, true) => (format!("{fps} fps"), T::MirrorConnected),
-                };
-                view.control = Control::Fact { value, warn: false };
-                name(T::MirrorHelp, sub, T::ArpaObsHelp)
-            }
             Self::Brightness => {
                 let (min, max) = (Brightness::MIN_PERCENT, Brightness::MAX_PERCENT);
                 let (stop, last) = stops(model.brightness, min, max, Brightness::STEP_PERCENT);
@@ -1943,6 +1927,12 @@ impl RowId {
                     SleepPhase::Ringing | SleepPhase::Waking => T::ArpaSleepWaking,
                 };
                 name(T::ArpaSleepMode, sub, T::ArpaSleepHelp)
+            }
+            Self::ZenMode => {
+                view.control = Control::Toggle {
+                    on: model.zen_enabled,
+                };
+                name(T::ArpaZenMode, T::ArpaZenSub, T::ArpaZenHelp)
             }
             Self::Alarm => {
                 let any = model.sleep.alarms().next().is_some();
@@ -2195,7 +2185,6 @@ impl RowId {
                 | Self::ClipLength
                 | Self::SaveClip
                 | Self::ClipBuffer
-                | Self::MirrorStatus
                 | Self::SpaceDrag
                 | Self::Quality
         )
@@ -2906,6 +2895,10 @@ fn set_flag(model: &mut MenuModel, actions: &mut ScreenActions, row: RowId, on: 
         RowId::SpaceDrag => {
             model.space_drag = on;
             actions.space_drag_changed = true;
+        }
+        RowId::ZenMode => {
+            model.zen_enabled = on;
+            actions.zen_enabled_changed = true;
         }
         RowId::Haptics => {
             model.haptics = on;

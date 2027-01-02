@@ -408,7 +408,7 @@ pub(crate) fn paint_keyboard(
         paint_top_button(canvas, fonts, state, rect, action);
     }
 
-    if state.mode == KeyboardMode::VrcChat {
+    if matches!(state.mode, KeyboardMode::VrcChat | KeyboardMode::AppText) {
         let box_rect = Rect::new(392.0, 28.0, 518.0, 44.0);
         canvas.fill_rounded_rect(box_rect, box_rect.h * 0.5, vision::PILL_TRACK);
         canvas.stroke_rounded_rect(
@@ -419,8 +419,14 @@ pub(crate) fn paint_keyboard(
         );
 
         let char_count = state.chat_buffer.chars().count();
-        let count_str = format!("{char_count}/144");
-        let count_color = if char_count >= 128 {
+        let count_str = if state.mode == KeyboardMode::AppText {
+            "VR".to_owned()
+        } else {
+            format!("{char_count}/144")
+        };
+        let count_color = if state.mode == KeyboardMode::AppText {
+            vision::BLUE
+        } else if char_count >= 128 {
             vision::ORANGE
         } else {
             vision::INK_3
@@ -438,6 +444,8 @@ pub(crate) fn paint_keyboard(
                 TextId::ChatboxPlaceholder.text(state.language).to_owned(),
                 vision::INK_3,
             )
+        } else if state.password_masked {
+            ("*".repeat(char_count), vision::INK_1)
         } else {
             (sanitize_latin1(&state.chat_buffer), vision::INK_1)
         };

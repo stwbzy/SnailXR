@@ -353,6 +353,15 @@ impl OverlayClient for MenuOverlay {
                     }
                 }
                 MenuEvent::SpaceDrag(on) => self.streamers.space_drag = on,
+                MenuEvent::ZenMode(on) => {
+                    self.zen_enabled = on;
+                    if !on {
+                        self.zen.leave();
+                        if self.desktop_mode {
+                            self.set_desktop_mode(false, input, output);
+                        }
+                    }
+                }
                 MenuEvent::BodySource(source) => self.streamers.tracking.picked_source(source),
                 MenuEvent::Language(language) => {
                     self.ui_language = language;
@@ -704,6 +713,7 @@ impl OverlayClient for MenuOverlay {
         }
 
         if stick_tap
+            && self.zen_enabled
             && !(left_l3 && right_r3)
             && !touch_gamepad_live
             && input.desktop_shape.is_none()
@@ -718,25 +728,63 @@ impl OverlayClient for MenuOverlay {
             0.0
         };
 
+        let keyboard_supported = self
+            .desktop
+            .as_ref()
+            .is_none_or(|desktop| desktop.keyboard_available());
+        let text_input_supported = self
+            .desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.text_input_available());
+
+        // Drain remote `TEXT_INPUT_V1` focus updates from local VR apps (e.g. Roblox).
+        let remote_text_update = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.take_remote_text_input());
+        if let Some(update) = remote_text_update {
+            if update.open {
+                let same_session = self.remote_text_session == Some(update.session_id);
+                if same_session {
+                    self.keyboard.sync_app_text(update.session_id, update.text);
+                } else {
+                    self.remote_text_session = Some(update.session_id);
+                    self.keyboard.begin_app_text(
+                        update.session_id,
+                        update.multiline,
+                        update.password,
+                        update.text,
+                    );
+                }
+                if !self.open && input.desktop_shape.is_none() && !self.vr_desktop_open {
+                    self.open_standalone_keyboard(input, now_s);
+                } else if !self.open {
+                    self.keyboard_presence.show(now_s);
+                    self.sync_keyboard_visual();
+                }
+            } else {
+                self.remote_text_session = None;
+                self.keyboard.end_app_text();
+                if self.standalone_keyboard {
+                    self.close_standalone_keyboard(false);
+                } else {
+                    self.sync_keyboard_visual();
+                }
+            }
+        }
+
         if toggle_keyboard_requested {
-            if !self.open
-                && input.desktop_shape.is_none()
-                && !self.vr_desktop_open
-                && overlay_supported
-            {
-                // Inside VRChat with the screen closed: open both screen and
-                // keyboard together immediately (no animation).
-                self.keyboard_presence.show_immediate();
-                self.open_vr_desktop(input, output);
+            if !self.open && input.desktop_shape.is_none() && !self.vr_desktop_open {
+                if self.standalone_keyboard {
+                    self.close_standalone_keyboard(true);
+                } else if keyboard_supported || text_input_supported {
+                    self.open_standalone_keyboard(input, now_s);
+                }
             } else if !self.keyboard_presence.toggle(now_s) {
                 self.release_keyboard();
             }
         }
 
-        let keyboard_supported = self
-            .desktop
-            .as_ref()
-            .is_none_or(|desktop| desktop.keyboard_available());
         let empty_presence = PresenceFrame {
             keyboard: None,
             bubble: None,
@@ -748,6 +796,9 @@ impl OverlayClient for MenuOverlay {
             self.rest_games(input, dt_clamped, output);
         }
         if self.open {
+            if self.standalone_keyboard {
+                self.close_standalone_keyboard(true);
+            }
             if self.vr_desktop_grab.take().is_some() {
                 self.publish_vr_desktop(true);
             }
@@ -790,6 +841,8 @@ impl OverlayClient for MenuOverlay {
                 output.quads.push(cursor);
             }
         } else if let Some(shape) = input.desktop_shape {
+            self.standalone_keyboard = false;
+            self.standalone_keyboard_grab = None;
             // Every desktop laser (mouse, keyboard, bubble) uses the smoothed ray.
             let smoothed = self.aim_filter.smooth(input);
             let input = &smoothed;
@@ -1281,6 +1334,175 @@ impl OverlayClient for MenuOverlay {
                 self.release_keyboard();
             }
             self.sync_toolbar_visual(use_goo_toolbar);
+        } else if self.standalone_keyboard {
+            let smoothed = self.aim_filter.smooth(input);
+            let input = &smoothed;
+            if self.standalone_keyboard_generation != Some(input.reference_space_generation) {
+                self.place_standalone_keyboard(input);
+            }
+            let presence = self
+                .keyboard_presence
+                .step(dt_clamped, now_s, input.opacity_available);
+            if presence.keyboard.is_none() && !presence.accepts_keyboard_input {
+                if let (Some(session_id), Some(desktop)) =
+                    (self.keyboard.app_text_session(), &self.desktop)
+                {
+                    desktop.push_text_input_event(
+                        session_id,
+                        snail_protocol::TextInputAction::Dismiss,
+                        String::new(),
+                    );
+                }
+                self.standalone_keyboard = false;
+                self.standalone_keyboard_grab = None;
+                self.release_keyboard();
+                output.forwarded_inputs = if touch_gamepad_live {
+                    self.gate.forward_gated(raw.inputs, [HandGate::Blocked; 2])
+                } else {
+                    self.gate.forward_gated(raw.inputs, watch.gates())
+                };
+            } else {
+                let mut hits: [Option<(geometry::QuadHit, [f32; 2])>; 2] = [None; 2];
+                if input.focused && presence.accepts_keyboard_input {
+                    for hand in [LEFT, RIGHT] {
+                        let Some(aim) = input.aim[hand] else {
+                            continue;
+                        };
+                        let dir = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
+                        if let Some(hit) = geometry::ray_hit_quad(
+                            aim.position,
+                            dir,
+                            self.standalone_keyboard_pose,
+                            self.standalone_keyboard_size,
+                        )
+                        .filter(|h| h.inside)
+                        {
+                            let px = geometry::local_to_pixel(
+                                hit.local,
+                                self.standalone_keyboard_size,
+                                [keyboard::KEYBOARD_WIDTH, keyboard::KEYBOARD_HEIGHT],
+                            );
+                            hits[hand] = Some((hit, px));
+                        }
+                    }
+                }
+
+                // Grip-grab to reposition the floating keyboard comfortably in 3D space.
+                let mut grab_beam: Option<OverlayQuad> = None;
+                if let Some(mut grab) = self.standalone_keyboard_grab {
+                    let grip = input.inputs[grab.hand].map_or(0.0, |c| c.grip);
+                    let aim = input.aim[grab.hand].filter(|_| input.focused);
+                    if grip < GRAB_RELEASE || aim.is_none() {
+                        self.standalone_keyboard_grab = None;
+                    } else if let Some(aim) = aim {
+                        if let Some(ctrl) = input.inputs[grab.hand].filter(|_| !grab.optical) {
+                            let stick_y = ctrl.thumbstick[1];
+                            let defl_y = ((stick_y.abs() - 0.25) / 0.75).max(0.0);
+                            if defl_y > 0.0 {
+                                grab.distance = (grab.distance
+                                    + stick_y.signum() * defl_y * GRAB_DISTANCE_SPEED * dt_clamped)
+                                    .clamp(0.45, 2.0);
+                            }
+                        }
+                        let dir = geometry::rotate(aim.orientation, [0.0, 0.0, -1.0]);
+                        let target_hit =
+                            geometry::add(aim.position, geometry::scale(dir, grab.distance));
+                        let head = input.head.unwrap_or(RigidPose::IDENTITY);
+                        let solved = geometry::solve_head_facing_grab(
+                            target_hit,
+                            head,
+                            grab.local_offset,
+                            0.40,
+                            geometry::sub(self.standalone_keyboard_pose.position, head.position),
+                        );
+                        self.standalone_keyboard_pose = RigidPose {
+                            position: solved.position,
+                            orientation: geometry::normalize_quat(geometry::mul_quat(
+                                solved.orientation,
+                                geometry::pitch_rotation(-18.0 * core::f32::consts::PI / 180.0),
+                            )),
+                        };
+                        self.standalone_keyboard_grab = Some(grab);
+                        let eye = input.head.map_or([0.0; 3], |h| h.position);
+                        if let Some((pose, length)) =
+                            geometry::beam_pose(aim.position, target_hit, eye)
+                        {
+                            grab_beam = Some(OverlayQuad::new(BEAM, pose, [BEAM_WIDTH, length]));
+                        }
+                    }
+                } else if input.focused {
+                    for hand in [RIGHT, LEFT] {
+                        if grip_pressed[hand] && !self.prev_grip_pressed[hand] {
+                            if let Some((hit, _)) = hits[hand] {
+                                let local_offset = geometry::rotate(
+                                    geometry::conjugate(self.standalone_keyboard_pose.orientation),
+                                    geometry::sub(
+                                        hit.point,
+                                        self.standalone_keyboard_pose.position,
+                                    ),
+                                );
+                                self.standalone_keyboard_grab = Some(VrDesktopGrab {
+                                    hand,
+                                    distance: hit.distance.clamp(0.45, 2.0),
+                                    local_offset,
+                                    aim_to_screen_orient: [0.0, 0.0, 0.0, 1.0],
+                                    free_rotate: false,
+                                    optical: input.optical_hands[hand].is_some(),
+                                });
+                                self.release_keyboard();
+                                let controller = if hand == LEFT {
+                                    ControllerId::LEFT
+                                } else {
+                                    ControllerId::RIGHT
+                                };
+                                self.emit_haptic(output, controller, 0.22, 10);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let grabbing_hand = self.standalone_keyboard_grab.map(|g| g.hand);
+                let base_gates = watch.gates();
+                let gates = [LEFT, RIGHT].map(|hand| {
+                    if touch_gamepad_live || hits[hand].is_some() || grabbing_hand == Some(hand) {
+                        HandGate::Blocked
+                    } else {
+                        base_gates[hand]
+                    }
+                });
+                output.forwarded_inputs = self.gate.forward_gated(raw.inputs, gates);
+
+                let anchor = KeyboardAnchor::standalone(
+                    self.standalone_keyboard_pose,
+                    self.standalone_keyboard_size,
+                );
+                Self::push_standalone_keyboard_quad(anchor, presence, self.glass_blur, output);
+                if let Some(beam) = grab_beam {
+                    output.quads.push(beam);
+                }
+
+                if self.standalone_keyboard_grab.is_none() {
+                    for hand in [LEFT, RIGHT] {
+                        let aiming = hits[hand].is_some();
+                        let raw_mask = entry_button_mask(input.inputs[hand]);
+                        if aiming && !self.vr_was_aiming[hand] {
+                            self.vr_entry_blocked_mask[hand] = raw_mask;
+                        } else if aiming {
+                            self.vr_entry_blocked_mask[hand] &= raw_mask;
+                        } else {
+                            self.vr_entry_blocked_mask[hand] = 0;
+                        }
+                        self.vr_was_aiming[hand] = aiming;
+                    }
+                    self.point_standalone_keyboard(input, anchor, presence, hits, dt, output);
+                } else {
+                    self.vr_was_aiming = [false; 2];
+                    self.vr_entry_blocked_mask = [0; 2];
+                    self.hand_triggers = [TriggerLatch::default(); 2];
+                    self.release_keyboard();
+                }
+            }
         } else {
             self.vr_was_aiming = [false; 2];
             self.vr_entry_blocked_mask = [0; 2];

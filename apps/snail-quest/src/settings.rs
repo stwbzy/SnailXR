@@ -797,6 +797,8 @@ impl ZenScene {
 /// Zen mode (plan `ZEN_MODE_PLAN.md`): local to the headset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ZenSettings {
+    /// Whether single right-stick tap can enter desktop/zen mode (`zen_enabled=`).
+    pub enabled: bool,
     pub scene: ZenScene,
     /// A soft ambient sound while in zen (`zen_ambient=`), on by default.
     pub ambient: bool,
@@ -805,6 +807,7 @@ pub(crate) struct ZenSettings {
 impl Default for ZenSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             scene: ZenScene::default(),
             ambient: true,
         }
@@ -1218,6 +1221,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
     let mut keyboard_full = None;
     let mut keyboard_dwell = None;
     let mut keyboard_dwell_ms = None;
+    let mut zen_enabled = None;
     let mut zen_scene = None;
     let mut passthrough_mix = None;
     let mut room_mode = None;
@@ -1460,6 +1464,14 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
                     value,
                 )?;
             }
+            "zen_enabled" => {
+                let value = match value {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err(invalid("zen_enabled")),
+                };
+                set_once(&mut zen_enabled, "zen_enabled", value)?;
+            }
             "zen_scene" => {
                 let value = ZenScene::parse(value).ok_or_else(|| invalid("zen_scene"))?;
                 set_once(&mut zen_scene, "zen_scene", value)?;
@@ -1697,6 +1709,7 @@ pub(crate) fn parse_settings(input: &str) -> Result<ParsedSettings, SettingsErro
         zen: {
             let defaults = ZenSettings::default();
             ZenSettings {
+                enabled: zen_enabled.unwrap_or(defaults.enabled),
                 scene: zen_scene.unwrap_or(defaults.scene),
                 ambient: zen_ambient.unwrap_or(defaults.ambient),
             }
@@ -1898,6 +1911,9 @@ pub(crate) fn serialize_settings(settings: &QuestSettings) -> String {
                 "off"
             },
         ));
+    }
+    if !settings.zen.enabled {
+        output.push_str("zen_enabled=off\n");
     }
     if settings.zen.scene != ZenScene::default() {
         output.push_str(&format!("zen_scene={}\n", settings.zen.scene.name()));
@@ -2421,6 +2437,7 @@ mod tests {
                     ..PassthroughSettings::default()
                 },
                 zen: ZenSettings {
+                    enabled: false,
                     scene: ZenScene::PaintedSea,
                     ambient: false,
                 },

@@ -81,7 +81,8 @@ pub(super) fn capabilities_for_refresh_with_av1(
             .union(CapabilityFlags::FAST_NACK_V1)
             .union(CapabilityFlags::WORKSPACES_V1)
             .union(CapabilityFlags::GAMEPAD_V1)
-            .union(CapabilityFlags::GAME_LAUNCHER_V1);
+            .union(CapabilityFlags::GAME_LAUNCHER_V1)
+            .union(CapabilityFlags::TEXT_INPUT_V1);
         if config.desktop_layer_supported {
             features = features.union(CapabilityFlags::DESKTOP_LAYER_V1);
         }

@@ -114,6 +114,8 @@ pub(crate) enum MenuEvent {
     ArpaRow(Option<f32>),
     /// «Drag space» was switched in the menu.
     SpaceDrag(bool),
+    /// «Zen mode» was switched in Headset settings.
+    ZenMode(bool),
     /// The body source was picked by hand: not worth a notice.
     BodySource(u8),
     /// Brightness of sleep mode in percent; `None` gives the user's back.
@@ -1021,6 +1023,7 @@ fn initial_model(setup: &RendererSetup) -> MenuModel {
     model.games_on_connect = settings.games_on_connect;
     model.workspace_dock_dwell = settings.workspace_dock_dwell;
     model.space_drag = settings.space_drag;
+    model.zen_enabled = settings.zen.enabled;
     model.keyboard_dwell = settings.keyboard_dwell;
     model.keyboard_dwell_ms = settings.keyboard_dwell_ms;
     if settings.menu == settings::MenuKind::Arpa {
@@ -1328,6 +1331,11 @@ impl Effects<'_> {
         if actions.space_drag_changed {
             self.settings.space_drag = model.space_drag;
             let _ = self.events.send(MenuEvent::SpaceDrag(model.space_drag));
+            save = true;
+        }
+        if actions.zen_enabled_changed {
+            self.settings.zen.enabled = model.zen_enabled;
+            let _ = self.events.send(MenuEvent::ZenMode(model.zen_enabled));
             save = true;
         }
         if actions.hold_changed {

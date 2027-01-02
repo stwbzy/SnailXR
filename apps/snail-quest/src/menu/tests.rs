@@ -561,6 +561,58 @@ fn closing_the_screen_leaves_desktop_mode() {
 }
 
 #[test]
+fn remote_text_input_opens_standalone_keyboard_without_desktop_monitor() {
+    let desktop = DesktopHandle::default();
+    desktop.begin_session(true);
+    desktop.set_overlay_available(true);
+    desktop.set_text_input_available(true);
+    let mut menu = MenuOverlay::new(MenuSetup {
+        settings: QuestSettings::default(),
+        settings_dir: None,
+        links: Some(MenuLinks {
+            connection: crate::connection::ConnectionStatusHandle::new(None),
+            remote: crate::remote_settings::RemoteSettingsHandle::default(),
+            target: crate::connection::ServerTargetHandle::new(None),
+            discovery: None,
+            video: None,
+            desktop: Some(desktop.clone()),
+            overlay_ex: None,
+            pairing: None,
+        }),
+        open_at_start: false,
+        battery: None,
+    })
+    .unwrap();
+
+    // Simulate Roblox focusing a TextBox over TEXT_INPUT_V1.
+    desktop.set_remote_text_input(crate::desktop::RemoteTextInputState {
+        open: true,
+        session_id: 7,
+        multiline: false,
+        password: false,
+        text: "hello".into(),
+    });
+    let out = step(&mut menu, &input(100, 0, 0.0));
+    assert!(menu.standalone_keyboard);
+    assert!(!menu.vr_desktop_open);
+    assert!(!menu.desktop_mode);
+    assert!(out.quads.iter().any(|q| q.layer == KEYBOARD));
+    assert!(!out.quads.iter().any(|q| q.layer == KEYBOARD_BUBBLE));
+
+    // Closing focus on the PC hides the standalone keyboard cleanly.
+    desktop.set_remote_text_input(crate::desktop::RemoteTextInputState {
+        open: false,
+        session_id: 7,
+        multiline: false,
+        password: false,
+        text: String::new(),
+    });
+    let out = step(&mut menu, &input(200, 0, 0.0));
+    assert!(!menu.standalone_keyboard);
+    assert!(!out.quads.iter().any(|q| q.layer == KEYBOARD));
+}
+
+#[test]
 fn a_hold_opens_the_menu_and_never_toggles_desktop_mode() {
     let mut menu = overlay(1.0);
     for t in (0..1_100).step_by(10) {
@@ -4461,6 +4513,36 @@ fn without_passthrough_a_saved_room_scene_becomes_the_sky() {
     menu.zen = zen::Zen::new(crate::settings::ZenScene::RealRoom, true);
     menu.passthrough_available(false, false);
     assert_eq!(menu.zen.scene(), crate::settings::ZenScene::PaintedSky);
+}
+
+#[test]
+fn disabling_zen_mode_blocks_single_right_stick_tap_from_entering_zen_or_desktop_mode() {
+    let mut menu = overlay(3.0);
+    menu.zen_enabled = false;
+    assert!(!menu.desktop_mode);
+    assert!(!menu.zen_bubble_visible());
+
+    // Simulate a single short right-stick tap (press then release within tap window).
+    let tap_down = input(100, touch_plus_buttons::THUMBSTICK_CLICK as u16, 0.0);
+    let mut tap_down_right = tap_down;
+    tap_down_right.inputs[RIGHT] = Some(ControllerInputSnapshot {
+        buttons_pressed: touch_plus_buttons::THUMBSTICK_CLICK as u16,
+        ..ControllerInputSnapshot::ZERO
+    });
+    tap_down_right.inputs[LEFT] = None;
+    step(&mut menu, &tap_down_right);
+
+    let mut tap_up_right = input(180, 0, 0.0);
+    tap_up_right.inputs[RIGHT] = Some(ControllerInputSnapshot::ZERO);
+    tap_up_right.inputs[LEFT] = None;
+    step(&mut menu, &tap_up_right);
+
+    assert!(
+        !menu.desktop_mode,
+        "single stick tap must not enter desktop/zen mode when Zen mode is disabled"
+    );
+    assert!(!menu.zen.is_active());
+    assert!(!menu.zen_bubble_visible());
 }
 
 #[test]

@@ -1653,6 +1653,11 @@ where
                     session.negotiated_features,
                     CapabilityFlags::KEYBOARD_V1,
                 ));
+                desktop.set_text_input_available(capability_negotiated(
+                    session.version,
+                    session.negotiated_features,
+                    CapabilityFlags::TEXT_INPUT_V1,
+                ));
                 desktop.set_gamepad_available(capability_negotiated(
                     session.version,
                     session.negotiated_features,
@@ -2617,6 +2622,24 @@ where
                         report.invalid_control_frames =
                             report.invalid_control_frames.saturating_add(1);
                     }
+                } else if let Message::TextInputState(state) = &envelope.message {
+                    last_peer_response = Instant::now();
+                    if message_permitted(
+                        session.version,
+                        session.negotiated_features,
+                        &envelope.message,
+                    ) {
+                        desktop.set_remote_text_input(crate::desktop::RemoteTextInputState {
+                            session_id: state.session_id,
+                            open: state.is_open(),
+                            multiline: state.is_multiline(),
+                            password: state.is_password(),
+                            text: state.text.to_owned(),
+                        });
+                    } else {
+                        report.invalid_control_frames =
+                            report.invalid_control_frames.saturating_add(1);
+                    }
                 } else if let Message::VrNotification(notif) = &envelope.message {
                     last_peer_response = Instant::now();
                     if message_permitted(
@@ -2730,6 +2753,9 @@ where
                 config,
                 handoff,
             )?;
+        }
+        while let Some(event) = desktop.take_text_input_event() {
+            send_text_input_event(session, &event, &mut settings_sequence, config, handoff)?;
         }
         if let Some((dx, dy)) = desktop.take_pointer_scroll() {
             send_pointer_scroll(session, dx, dy, &mut settings_sequence, config, handoff)?;
@@ -3806,6 +3832,37 @@ fn send_key_event(
         sequence: next,
         key,
         pressed,
+    });
+    if !message_permitted(session.version, session.negotiated_features, &message) {
+        return Ok(());
+    }
+    *sequence = next;
+    send_control(
+        &mut session.control,
+        Envelope {
+            version: session.version,
+            session_id: session.session_id,
+            message,
+        },
+        config.handshake_timeout,
+        config.poll_interval,
+        handoff,
+    )
+}
+
+fn send_text_input_event(
+    session: &mut NetworkSession,
+    event: &crate::desktop::OutgoingTextInputEvent,
+    sequence: &mut Sequence,
+    config: NetworkWorkerConfig,
+    handoff: &TrackingHandoff,
+) -> Result<(), NetworkWorkerError> {
+    let next = Sequence::new(sequence.get().wrapping_add(1));
+    let message = Message::TextInputEvent(snail_protocol::TextInputEvent {
+        sequence: next,
+        session_id: event.session_id,
+        action: event.action,
+        text: &event.text,
     });
     if !message_permitted(session.version, session.negotiated_features, &message) {
         return Ok(());

@@ -805,6 +805,9 @@ texts! {
     ArpaClockHelp => "Choose 12-hour or 24-hour time.", "Cómo se muestra la hora.";
     ArpaPageScale => "Scale", "Escala";
     ArpaPageSleep => "Sleep", "Sueño";
+    ArpaZenMode => "Zen mode", "Modo zen";
+    ArpaZenSub => "Right stick tap to enter", "Toque al stick derecho para entrar";
+    ArpaZenHelp => "Allows entering zen mode with a single right-stick tap. Turn off so games using right-stick click never trigger zen mode.", "Permite entrar al modo zen con un toque al stick derecho. Desactívalo para que los juegos que usan clic del stick derecho no lo activen.";
     ArpaSleepMode => "Sleep mode", "Modo sueño";
     ArpaSleepSub => "Dims smoothly in 1 min", "Se oscurece en un minuto";
     ArpaSleepNow => "Sleep", "Dormir";

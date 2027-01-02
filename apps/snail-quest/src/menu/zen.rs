@@ -248,45 +248,55 @@ pub(crate) fn ambient_kind(scene: ZenScene) -> Option<AmbientKind> {
     }
 }
 
-/// Where the bubble sits beside a desktop screen (at the right edge, half way
-/// up, tilted like the keyboard bubble), and its diameter in metres.
+/// Where the floating zen moon bubble sits beside a desktop screen: at the
+/// top-right edge (clear of the middle-right workspace dock) and tangent to the
+/// screen's curve when curved, plus its diameter in metres.
 pub(crate) fn bubble_beside(shape: DesktopShape) -> (RigidPose, f32) {
     match shape {
-        DesktopShape::Quad { pose, size } => bubble_beside_quad(pose, size),
+        DesktopShape::Quad { pose, size } => {
+            let edge = RigidPose {
+                position: geometry::add(
+                    pose.position,
+                    geometry::rotate(pose.orientation, [size[0] * 0.5, 0.0, 0.0]),
+                ),
+                orientation: pose.orientation,
+            };
+            bubble_at_right_edge(edge, size)
+        }
         DesktopShape::Cylinder {
             pose,
             radius,
             central_angle,
             aspect_ratio,
         } => {
-            let arc_w = (radius * central_angle).max(0.5);
-            let height = (arc_w / aspect_ratio.max(0.25)).max(0.25);
-            let front_center = geometry::add(
-                pose.position,
-                geometry::rotate(pose.orientation, [0.0, 0.0, -radius]),
-            );
-            bubble_beside_quad(
-                RigidPose {
-                    position: front_center,
-                    orientation: pose.orientation,
-                },
-                [arc_w, height],
-            )
+            let half = central_angle * 0.5;
+            let arc = (radius * central_angle).max(0.5);
+            let height = (arc / aspect_ratio.max(0.25)).max(0.25);
+            let local_edge = [radius * half.sin(), 0.0, -radius * half.cos()];
+            let edge = RigidPose {
+                position: geometry::add(
+                    pose.position,
+                    geometry::rotate(pose.orientation, local_edge),
+                ),
+                orientation: geometry::normalize_quat(geometry::mul_quat(
+                    pose.orientation,
+                    geometry::yaw_rotation(-half),
+                )),
+            };
+            bubble_at_right_edge(edge, [arc, height])
         }
     }
 }
 
-fn bubble_beside_quad(screen: RigidPose, size: [f32; 2]) -> (RigidPose, f32) {
+fn bubble_at_right_edge(edge: RigidPose, size: [f32; 2]) -> (RigidPose, f32) {
     let diameter = (size[0] * 0.06).clamp(BUBBLE_MIN_DIAMETER_M, BUBBLE_MAX_DIAMETER_M);
-    let local = [
-        size[0] * 0.5 + BUBBLE_GAP_M + diameter * 0.5,
-        0.0,
-        BUBBLE_FORWARD_M,
-    ];
+    let min_y_above_dock = super::workspace_dock::DOCK_HEIGHT_M * 0.5 + diameter * 0.5 + 0.02;
+    let y = (size[1] * 0.5 - diameter * 0.5).max(min_y_above_dock);
+    let local = [BUBBLE_GAP_M + diameter * 0.5, y, BUBBLE_FORWARD_M];
     (
         RigidPose {
-            position: geometry::add(screen.position, geometry::rotate(screen.orientation, local)),
-            orientation: screen.orientation,
+            position: geometry::add(edge.position, geometry::rotate(edge.orientation, local)),
+            orientation: edge.orientation,
         },
         diameter,
     )
@@ -693,15 +703,40 @@ mod tests {
     }
 
     #[test]
-    fn bubble_sits_to_the_right_of_the_screen_at_mid_height() {
+    fn bubble_sits_at_top_right_clear_of_workspace_dock_and_follows_curved_screen() {
         let shape = DesktopShape::Quad {
             pose: RigidPose::IDENTITY,
             size: [1.6, 0.9],
         };
         let (pose, diameter) = bubble_beside(shape);
         assert!(pose.position[0] > 0.8 + diameter * 0.5);
-        assert_eq!(pose.position[1], 0.0);
+        // Sits near the top-right corner, well above the workspace dock.
+        assert!(
+            pose.position[1] - diameter * 0.5
+                > super::super::workspace_dock::DOCK_HEIGHT_M * 0.5
+        );
         assert!((BUBBLE_MIN_DIAMETER_M..=BUBBLE_MAX_DIAMETER_M).contains(&diameter));
+
+        // Curved screen: follows the curved right edge forward (+Z) and angles inward.
+        let half = 0.5_f32;
+        let radius = 1.6_f32;
+        let curved = DesktopShape::Cylinder {
+            pose: RigidPose::IDENTITY,
+            radius,
+            central_angle: half * 2.0,
+            aspect_ratio: 16.0 / 9.0,
+        };
+        let (cpose, cdiameter) = bubble_beside(curved);
+        let edge_x = radius * half.sin();
+        let edge_z = -radius * half.cos();
+        assert!(cpose.position[0] > edge_x);
+        assert!(cpose.position[2] > edge_z);
+        assert!(
+            cpose.position[1] - cdiameter * 0.5
+                > super::super::workspace_dock::DOCK_HEIGHT_M * 0.5
+        );
+        // Orientation turns inward toward the user (negative yaw around Y).
+        assert!(cpose.orientation[1] < -0.1);
     }
 
     #[test]
