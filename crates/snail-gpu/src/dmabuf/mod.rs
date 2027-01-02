@@ -3918,6 +3918,13 @@ impl ZeroCopyVideoSession {
         Ok(())
     }
 
+    /// See [`crate::VaapiDmaBufEncoder::set_narrow`]. VA-API only.
+    pub fn set_narrow(&mut self, narrow: bool) {
+        if let Some(VideoEncodeBackend::Vaapi { encoder, .. }) = self.backend.as_mut() {
+            encoder.set_narrow(narrow);
+        }
+    }
+
     /// See [`crate::VaapiDmaBufEncoder::recover_from`]. VA-API only.
     pub fn recover_from(&mut self, last_good: FrameId) -> bool {
         match self.backend.as_mut() {

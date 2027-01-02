@@ -279,6 +279,7 @@ mod ffi {
             err_cap: usize,
         ) -> c_int;
 
+        pub fn snail_va_enc_set_narrow(enc: *mut SnailVaEnc, narrow: c_int);
         pub fn snail_va_enc_set_chroma_qp_boost(enc: *mut SnailVaEnc, steps: u32);
 
         pub fn snail_va_enc_export_surface(
@@ -646,6 +647,18 @@ impl VaapiDmaBufEncoder {
                 return Err(c_err_string(&err));
             }
             Ok(())
+        }
+    }
+
+    /// While the network cannot carry the video, every frame stays close to its
+    /// share of the bitrate, keyframes too: a big one would not fit.
+    pub fn set_narrow(&mut self, narrow: bool) {
+        #[cfg(not(snail_has_vaapi))]
+        let _ = narrow;
+        #[cfg(snail_has_vaapi)]
+        // SAFETY: self.raw is live.
+        unsafe {
+            ffi::snail_va_enc_set_narrow(self.raw, narrow.into());
         }
     }
 

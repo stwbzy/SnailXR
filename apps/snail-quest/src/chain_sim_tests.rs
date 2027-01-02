@@ -58,6 +58,18 @@ struct Scenario {
     seed: u64,
     brake: bool,
     protection: Protection,
+    encoder: EncoderModel,
+}
+
+/// How the sizes follow the brake (`vq_bench`, Arc A750, 2027-01-01).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EncoderModel {
+    /// Keyframes shrink as much as the other frames.
+    Even,
+    /// AV1 without a cap: a tenth of the way each frame, keyframes too.
+    SlowAv1,
+    /// AV1 told that the network is narrow: a keyframe is at most four frames.
+    NarrowAv1,
 }
 
 /// Everything after [`LIMIT_AT_NS`].
@@ -121,9 +133,41 @@ struct Encoder {
     fps: u64,
     rate_bps: f32,
     changed_at: u64,
+    /// Share that [`EncoderModel::SlowAv1`] has reached.
+    reached: f32,
 }
 
 impl Encoder {
+    /// Bytes of the next frame.
+    fn next_bytes(
+        &mut self,
+        scenario: &Scenario,
+        keyframe: bool,
+        limit: Option<u32>,
+        now: u64,
+    ) -> usize {
+        let wanted_bps = (scenario.frame_bytes * 8 * scenario.fps as usize) as f32;
+        let share = self.next(wanted_bps, limit, now);
+        self.reached = if share < self.reached {
+            self.reached + (share - self.reached) * 0.1
+        } else {
+            share
+        };
+        let share = match scenario.encoder {
+            EncoderModel::SlowAv1 => self.reached,
+            _ => share,
+        };
+        let frame = scenario.frame_bytes as f32 * share;
+        let bytes = match (keyframe, scenario.encoder) {
+            (false, _) => frame,
+            (true, EncoderModel::NarrowAv1) => (scenario.frame_bytes as f32 * 3.8 * self.rate_bps
+                / wanted_bps)
+                .min(scenario.keyframe_bytes as f32),
+            (true, _) => scenario.keyframe_bytes as f32 * share,
+        };
+        bytes as usize
+    }
+
     /// Share of the full size that the next frame has.
     fn next(&mut self, wanted_bps: f32, limit_bps: Option<u32>, now: u64) -> f32 {
         let rate = limit_bps.map_or(wanted_bps, |limit| wanted_bps.min(limit as f32));
@@ -274,6 +318,7 @@ fn run(scenario: Scenario) -> Outcome {
         fps: scenario.fps,
         rate_bps: (scenario.frame_bytes * 8 * scenario.fps as usize) as f32,
         changed_at: 0,
+        reached: 1.0,
     };
     // As the headset counts them: up to the newest packet it has seen.
     let (mut expected, mut received, mut feedbacks) = (0_u64, 0_u64, 0_u32);
@@ -303,16 +348,12 @@ fn run(scenario: Scenario) -> Outcome {
         match event {
             Event::StartFrame(frame) => {
                 let keyframe = std::mem::take(&mut force_keyframe);
-                let nominal = if keyframe {
+                if keyframe {
                     last_keyframe = Some((frame, now));
-                    scenario.keyframe_bytes
-                } else {
-                    scenario.frame_bytes
-                };
-                let wanted_bps = (scenario.frame_bytes * 8 * scenario.fps as usize) as u32;
+                }
                 let limit = brake.limit_bps().filter(|_| scenario.brake);
-                let share = encoder.next(wanted_bps as f32, limit, now);
-                let total = FRAME_METADATA_LEN + (nominal as f32 * share) as usize;
+                let total =
+                    FRAME_METADATA_LEN + encoder.next_bytes(&scenario, keyframe, limit, now);
                 let data = total.div_ceil(MAX_VIDEO_SHARD_BYTES) as u16;
                 let (parity, blocks) = policy
                     .plan(scenario.protection != Protection::Xor)
@@ -544,6 +585,7 @@ fn benchmark(network: &'static str) -> Scenario {
         seed: 7,
         brake: true,
         protection: Protection::Xor,
+        encoder: EncoderModel::Even,
     }
 }
 
@@ -665,11 +707,41 @@ fn a_network_that_stays_narrow_stops_the_picture_once() {
     }
 }
 
+/// The next one that day: a slower game, so bigger frames, and AV1.
+fn slow_game_test(seed: u64, encoder: EncoderModel) -> Scenario {
+    Scenario {
+        fps: 24,
+        frame_bytes: 150_000,
+        keyframe_bytes: 540_000,
+        encoder,
+        ..headset_test(seed)
+    }
+}
+
+/// Keyframes of half a megabyte do not fit in the queue of a narrow network:
+/// each one was lost and asked for again (1.6 s here, 3 long stops on the
+/// headset).
+#[test]
+fn keyframes_that_fit_end_the_stop_sooner() {
+    for seed in 1..=3 {
+        let [slow, narrow] = [EncoderModel::SlowAv1, EncoderModel::NarrowAv1]
+            .map(|encoder| run(slow_game_test(seed, encoder)));
+        assert!(slow.longest_freeze_ms > 1_500, "{slow:?}");
+        assert!(narrow.longest_freeze_ms <= 900, "{narrow:?}");
+        assert!(narrow.keyframes < slow.keyframes, "{narrow:?} {slow:?}");
+    }
+}
+
 #[test]
 #[ignore = "prints"]
 fn headset_test_table() {
     for seed in 1..=5 {
         println!("{:?}", run(headset_test(seed)));
+    }
+    for encoder in [EncoderModel::SlowAv1, EncoderModel::NarrowAv1] {
+        for seed in 1..=5 {
+            println!("{encoder:?} {:?}", run(slow_game_test(seed, encoder)));
+        }
     }
 }
 

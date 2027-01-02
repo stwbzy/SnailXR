@@ -78,6 +78,9 @@ struct SnailVaEnc {
     uint32_t ref_slot;
     uint8_t has_ref;
     uint8_t bitrate_dirty;
+    uint8_t caps_size;  /* the driver takes a largest frame size */
+    uint8_t narrow;     /* the network cannot carry the video */
+    uint8_t was_narrow; /* since the stream started: the cap must be lifted */
     uint16_t frame_num;
     uint16_t poc;
     VAPictureH264 ref_pic;
@@ -986,8 +989,12 @@ static uint32_t rir_unit(const SnailVaEnc *enc) {
  * instead of 800, as sharp as the frames around it. It costs a second pass (9 ms)
  * that frames under the cap do not pay. AV1 hardly obeys it. */
 #define SNAIL_HEVC_KEYFRAME_PERCENT 250u
+/* AV1 has no cap until the network gets narrow. The driver takes it loosely:
+ * with 45 kB a frame the first keyframe goes from 405 to 172 kB, and frames
+ * reach the new size in 1 or 2 pictures instead of a second. */
+#define SNAIL_AV1_NARROW_PERCENT 120u
 /* No cap goes below this: at 4 Mbps, 250 % is 17 kB and the text of a desktop
- * cannot be read. Below the nominal bitrate the network is full: no floor. */
+ * cannot be read. On a narrow network it would not arrive: no floor. */
 #define SNAIL_KEYFRAME_FLOOR_BITS (300000u * 8u)
 
 static void apply_tuning(SnailVaEnc *enc) {
@@ -996,6 +1003,8 @@ static void apply_tuning(SnailVaEnc *enc) {
     enc->rir_flags = 0;
     enc->max_frame_percent = 0;
     enc->max_keyframe_percent = 0;
+    enc->caps_size = 0;
+    enc->was_narrow = enc->narrow;
     enc->quality_level = 0;
     enc->num_slices = 1;
     enc->slice_rows = 0;
@@ -1027,6 +1036,7 @@ static void apply_tuning(SnailVaEnc *enc) {
             fprintf(stderr, "snail-va: intra refresh unsupported, keeping periodic IDR\n");
         }
     }
+    enc->caps_size = q[1].value != 0 && enc->rc_mode != VA_RC_CQP;
     uint32_t keyframe_percent = t->max_keyframe_percent;
     if (keyframe_percent == 0 && enc->codec == SNAIL_VA_CODEC_HEVC && q[1].value) {
         keyframe_percent = SNAIL_HEVC_KEYFRAME_PERCENT;
@@ -1521,6 +1531,13 @@ int snail_va_enc_set_bitrate(
     }
     enc->bitrate_bps = bitrate_bps;
     return snail_va_enc_set_rc_bitrate(enc, bitrate_bps, err_buf, err_cap);
+}
+
+void snail_va_enc_set_narrow(SnailVaEnc *enc, int narrow) {
+    if (!enc || enc->narrow == (narrow != 0)) return;
+    enc->narrow = narrow != 0;
+    enc->was_narrow |= enc->narrow;
+    enc->bitrate_dirty = 1; /* the driver only reads the cap then */
 }
 
 int snail_va_enc_set_rc_bitrate(
@@ -2700,7 +2717,17 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
      * first picture and at every change of bitrate, and that first picture is
      * the one that grows: 1100 kB for a budget of 80. So every picture carries
      * the cap, not only the keyframes. */
-    if ((enc->max_frame_percent || enc->max_keyframe_percent) && enc->fps_num) {
+    uint32_t frame_percent = enc->max_frame_percent;
+    uint32_t keyframe_percent = enc->max_keyframe_percent;
+    int lifted = 0;
+    if (enc->codec == SNAIL_VA_CODEC_AV1 && enc->caps_size && !frame_percent && !keyframe_percent) {
+        if (enc->narrow) {
+            keyframe_percent = SNAIL_AV1_NARROW_PERCENT;
+        } else if (enc->was_narrow) {
+            lifted = 1;
+        }
+    }
+    if ((frame_percent || keyframe_percent || lifted) && enc->fps_num) {
         VAEncMiscParameterBufferMaxFrameSize cap;
         memset(&cap, 0, sizeof(cap));
 #if defined(__GNUC__) || defined(__clang__)
@@ -2711,14 +2738,13 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
-        uint32_t percent = (is_idr && enc->max_keyframe_percent) || !enc->max_frame_percent
-                               ? enc->max_keyframe_percent
-                               : enc->max_frame_percent;
+        uint32_t percent =
+            (is_idr && keyframe_percent) || !frame_percent ? keyframe_percent : frame_percent;
         uint64_t bits = (uint64_t)(enc->rc_bitrate_bps / enc->fps_num) * percent / 100u;
-        if (percent != enc->max_frame_percent && enc->rc_bitrate_bps >= enc->bitrate_bps
-            && bits < SNAIL_KEYFRAME_FLOOR_BITS) {
+        if (percent != frame_percent && !enc->narrow && bits < SNAIL_KEYFRAME_FLOOR_BITS) {
             bits = SNAIL_KEYFRAME_FLOOR_BITS;
         }
+        if (lifted) bits = (uint64_t)enc->coded_buf_size * 8u;
         cap.max_frame_size = bits > UINT32_MAX ? UINT32_MAX : (uint32_t)bits;
         submit_misc(enc, VAEncMiscParameterTypeMaxFrameSize, &cap, sizeof(cap));
     }

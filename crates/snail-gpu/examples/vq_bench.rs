@@ -9,7 +9,8 @@
 //! ```
 //!
 //! The clip plays forwards and backwards, so there is never a scene cut. The
-//! schedule changes the rate control bitrate before the given frame.
+//! schedule changes the rate control bitrate before the given frame; `26n` also
+//! tells the encoder that the network is narrow.
 //! `SNAILXR_ENC_*` tuning applies as in the server. `VQ_FOVEATE=<edge ratio>`
 //! encodes a foveated picture and `VQ_EYE=<width>x<height>` sets the encoded eye
 //! (that of the clip by default). The header line then ends with the encoded
@@ -61,7 +62,10 @@ fn main() -> Result<(), Error> {
             text.split(',')
                 .map(|step| {
                     let (frame, mbps) = step.split_once(':').ok_or("schedule: frame:mbps")?;
-                    Ok((frame.parse::<usize>()?, bps(mbps)?))
+                    let (mbps, narrow) = mbps
+                        .strip_suffix('n')
+                        .map_or((mbps, false), |mbps| (mbps, true));
+                    Ok((frame.parse::<usize>()?, bps(mbps)?, narrow))
                 })
                 .collect::<Result<Vec<_>, Error>>()
         })
@@ -156,7 +160,8 @@ fn main() -> Result<(), Error> {
             session.register_image(&register, fd)?;
             textures.push(texture);
         }
-        if let Some((_, rate)) = schedule.iter().find(|(frame, _)| *frame == index) {
+        if let Some((_, rate, narrow)) = schedule.iter().find(|(frame, ..)| *frame == index) {
+            session.set_narrow(*narrow);
             session.set_rc_bitrate_bps(*rate)?;
         }
         // Frame ids start at 1, so the last good one is the lost index itself.

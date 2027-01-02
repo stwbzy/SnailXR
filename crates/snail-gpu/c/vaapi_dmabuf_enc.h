@@ -140,6 +140,10 @@ int snail_va_enc_set_bitrate(
     size_t err_cap
 );
 
+/* The network cannot carry the video: keep every frame, keyframes too, close
+ * to its share of the bitrate. */
+void snail_va_enc_set_narrow(SnailVaEnc *enc, int narrow);
+
 /* Rate the rate control works to, without touching the stream's nominal bitrate
  * (nor its AV1 level). The encoder gives every frame rc_bitrate_bps / fps_num, so
  * the host uses this to spend the bits of the frames a slow game never sends.

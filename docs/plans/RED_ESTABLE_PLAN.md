@@ -275,3 +275,24 @@ retraso. Son unos 1,6 Mbps más; con la red llena no hay copias. `SNAILXR_AUDIO_
 
 Medido con el búfer real del visor y pérdidas sueltas. Una ráfaga que se lleve los dos envíos sigue dejando hueco. El
 micrófono sigue igual: necesita cambiar la APK.
+
+### Imágenes completas que caben (tras la prueba de las 22:21 en el visor)
+AV1, 31 Mbps, juego a 24 img/s. Con 20 Mbps: 31 imágenes completas pedidas en 30 s, 3 congelamientos fuertes. El tope de
+RED-2 solo existía en HEVC: la primera imagen completa tras frenar pesó 542 kB y en la cola de esa red caben unos
+250 kB, así que se perdía y el visor pedía otra. Además, en AV1 los fotogramas tardaban casi 1 s en encoger. Y en HEVC
+el suelo de 300 kB seguía puesto con el freno si el juego iba lento.
+
+Ahora el freno avisa al codificador (`set_narrow`): en AV1 pone un tope del 120 % y en HEVC quita el suelo. Al soltar el
+freno se levanta: los tamaños vuelven a ser los de antes. `vq_bench`, Arc A750, AV1 a 45 kB por fotograma (kB):
+
+| | 4 primeros fotogramas | 1.ª imagen completa | 2.ª |
+|---|---|---|---|
+| Antes | 147, 127, 125, 119 | 405 | 177 |
+| Ahora | 90, 71, 57, 51 | 169 | 133 |
+
+Simulador, 5 semillas: la parada más larga pasa de 1,64 a 0,87 s y las imágenes completas de 21 a unas 15. Hay más
+paradas cortas (8 en vez de 5). En el visor está sin probar. Durante el atasco se verá más borroso.
+- **Probado y descartado:** callar el vídeo hasta vaciar la cola antes de la imagen completa (no mejora); en AV1 el
+  driver ignora los límites de QP y el tamaño del búfer (HRD).
+- **Pendiente:** el vídeo de la ventana del escritorio (hasta 8 Mbps) va fuera del freno; en la prueba se abrió dos veces
+  en pleno atasco.

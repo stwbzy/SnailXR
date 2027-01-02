@@ -3865,6 +3865,7 @@ fn run_frame_host_worker(
                 let mut ssw_submitted = None;
                 let foveation = controller.active_config().foveation;
                 session.set_foveation(foveation);
+                session.set_narrow(mailbox.is_limited());
                 if session.supports_rc_bitrate() {
                     let rate = StreamRate {
                         bitrate_bps: mailbox.limited_bitrate(session.bitrate_bps()),
@@ -4182,6 +4183,7 @@ fn run_frame_host_worker(
                             last_published_frame.is_none() || mailbox.take_idr_request();
                         let idle_encode_started = Instant::now();
                         session.set_foveation(controller.active_config().foveation);
+                        session.set_narrow(mailbox.is_limited());
                         let rate = mailbox.limited_bitrate(session.rc_bitrate_bps());
                         follow_rate(&mut session, rate);
                         match session.compose_and_encode_composited_gop(
@@ -4866,6 +4868,7 @@ fn encode_desktop_frame(
     };
     let started = Instant::now();
     session.set_foveation(controller.active_config().foveation);
+    session.set_narrow(mailbox.is_limited());
     let rate = mailbox.limited_bitrate(session.bitrate_bps());
     follow_rate(session, rate);
     match session.compose_and_encode_composited_gop(
