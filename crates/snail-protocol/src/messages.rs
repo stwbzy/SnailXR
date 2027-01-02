@@ -1179,6 +1179,10 @@ pub enum Message<'a> {
     GameRequest(crate::games::GameRequest),
     /// How opening a game goes (`v0.30`, `GAME_LAUNCHER_V1`).
     GameLaunchStatus(crate::games::GameLaunchStatus),
+    /// Focus state of an in-VR text field (`v0.32`, `TEXT_INPUT_V1`).
+    TextInputState(crate::text_input::TextInputState<'a>),
+    /// Edit action from the headset's floating keyboard (`v0.32`, `TEXT_INPUT_V1`).
+    TextInputEvent(crate::text_input::TextInputEvent<'a>),
 }
 
 /// Common wire envelope plus one decoded/encodable protocol message.

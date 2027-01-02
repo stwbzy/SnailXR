@@ -37,7 +37,8 @@ const UNPAIRED_BLOCKED: CapabilityFlags = CapabilityFlags::DESKTOP_V1
     .union(CapabilityFlags::META_BODY_V1)
     .union(CapabilityFlags::HAND_TRACKING_V1)
     .union(CapabilityFlags::GAMEPAD_V1)
-    .union(CapabilityFlags::WORKSPACES_V1);
+    .union(CapabilityFlags::WORKSPACES_V1)
+    .union(CapabilityFlags::TEXT_INPUT_V1);
 
 /// A repeated refusal is printed at most this often.
 const REPEAT_LOG_PERIOD: Duration = Duration::from_secs(10);

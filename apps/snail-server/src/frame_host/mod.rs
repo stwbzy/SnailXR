@@ -1136,6 +1136,14 @@ pub struct FrameHostConfig {
     pub streamers: Option<crate::streamers::StreamersLink>,
 }
 
+/// How long a disconnected VR application keeps the server in immersive mode
+/// before falling back to standalone desktop mode. Games like Roblox tear down
+/// and recreate their Vulkan device + OpenXR session for ~350–1000 ms when
+/// transitioning from home into an experience; holding immersive mode across
+/// that brief handoff avoids flashing the standalone desktop screen and
+/// activating the virtual desktop pointer mid-load.
+pub const DEFAULT_VR_DISCONNECT_GRACE: Duration = Duration::from_millis(2_500);
+
 /// Where the frame host finds the desktop capture helper.
 #[derive(Clone, Debug)]
 pub struct DesktopHostConfig {
@@ -1143,6 +1151,8 @@ pub struct DesktopHostConfig {
     pub capture_socket: PathBuf,
     /// Shared with the control loop (source list, `DESKTOP_V1` sessions).
     pub link: Arc<DesktopLink>,
+    /// Grace window after a VR client disconnects before switching to desktop.
+    pub vr_disconnect_grace: Duration,
 }
 
 /// How often the frame budget reads the headset's decode time and is reported.
@@ -2550,6 +2560,7 @@ fn run_frame_host_worker(
     let mut last_pose_session: Option<snail_core::SessionId> = None;
     let mut last_desktop_fail_pose_seq: Option<u32> = None;
     let mut last_desktop_fail_at: Option<Instant> = None;
+    let mut last_vr_disconnect_at: Option<Instant> = None;
     let mut synced_refresh_millihz = config.refresh_millihz;
     let mut ssw_recorder: Option<SswRecorder> = None;
     let mut hsaa_recorder: Option<HsaaRecorder> = None;
@@ -3038,9 +3049,21 @@ fn run_frame_host_worker(
         // monitor and composite it as a 3D quad over the stereo VR scene.
         let mut active_vr_desktop_quad: Option<OverlayRenderQuad> = None;
         if let (Some(capture), Some(desktop_config)) = (desktop.as_mut(), config.desktop.as_ref()) {
-            let want_desktop = conn.is_none() && desktop_config.link.session_desktop();
-            let want_vr_overlay = conn.is_some() && desktop_config.link.overlay_visible();
-            let layer_usable = conn.is_some()
+            let session_desktop = desktop_config.link.session_desktop();
+            if !session_desktop {
+                // A fresh headset connection with no VR app running must enter
+                // desktop mode immediately rather than waiting on a stale grace
+                // timer from a previous session.
+                last_vr_disconnect_at = None;
+            }
+            let in_vr_reconnect_grace = conn.is_none()
+                && matches!(mode, HostMode::Immersive)
+                && last_vr_disconnect_at
+                    .is_some_and(|at| at.elapsed() < desktop_config.vr_disconnect_grace);
+            let vr_active = conn.is_some() || in_vr_reconnect_grace;
+            let want_desktop = !vr_active && session_desktop;
+            let want_vr_overlay = vr_active && desktop_config.link.overlay_visible();
+            let layer_usable = vr_active
                 && matches!(mode, HostMode::Immersive)
                 && desktop_config.link.layer_usable();
             let want_layer = layer_usable && want_vr_overlay;
@@ -3527,6 +3550,7 @@ fn run_frame_host_worker(
                     }
                     client_pid.store(c.peer_pid().unwrap_or(0), Ordering::Release);
                     conn = Some(c);
+                    last_vr_disconnect_at = None;
                     client_connected.store(true, Ordering::Release);
                     last_published_frame = None;
                     mailbox.request_idr();
@@ -3680,6 +3704,7 @@ fn run_frame_host_worker(
         }
         if batch.disconnected {
             conn = None;
+            last_vr_disconnect_at = Some(Instant::now());
             client_connected.store(false, Ordering::Release);
             comp_state = HostCompositorState::default();
             if let Some(spectator) = spectator.as_mut() {

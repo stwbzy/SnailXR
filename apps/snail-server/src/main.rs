@@ -1594,6 +1594,7 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                 .map(|(socket, link)| DesktopHostConfig {
                     capture_socket: socket.clone(),
                     link: Arc::clone(link),
+                    vr_disconnect_grace: snail_server::DEFAULT_VR_DISCONNECT_GRACE,
                 }),
             streamers: streamers_link.clone(),
         },
@@ -1724,6 +1725,19 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         .ok();
     if let Some(games) = &games {
         server = server.with_games(games.link());
+    }
+    let text_input_socket =
+        PathBuf::from(&pose_socket).with_file_name(snail_local_ipc::TEXT_INPUT_SOCKET_NAME);
+    match snail_local_ipc::TextInputIpcServer::bind(&text_input_socket) {
+        Ok(text_input) => {
+            server = server.with_text_input(text_input);
+        }
+        Err(err) => {
+            eprintln!(
+                "warning: in-VR text input IPC unavailable ({}): {err}",
+                text_input_socket.display()
+            );
+        }
     }
     let pairing_status = pairing.as_ref().map(PairingGate::describe);
     if let Some(gate) = pairing {

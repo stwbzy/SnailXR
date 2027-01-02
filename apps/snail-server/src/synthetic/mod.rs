@@ -114,6 +114,8 @@ pub struct M7SyntheticServer {
     desktop: Option<Arc<crate::DesktopLink>>,
     /// VR game launcher; `GAME_LAUNCHER_V1` is advertised only with it.
     games: Option<crate::games::GamesLink>,
+    /// Local Unix socket for in-VR text input (`TEXT_INPUT_V1`).
+    text_input: Option<snail_local_ipc::TextInputIpcServer>,
     /// Bidirectional Linux virtual audio runtime (`AUDIO_V1` + `MIC_V1`, RFC-0008).
     #[cfg(target_os = "linux")]
     audio: Option<Arc<snail_audio::LinuxAudioRuntime>>,
@@ -333,6 +335,7 @@ impl M7SyntheticServer {
             events: crate::events::Events::new(),
             desktop: None,
             games: None,
+            text_input: None,
             #[cfg(target_os = "linux")]
             audio: None,
             advertise_audio_v1: false,
@@ -361,6 +364,14 @@ impl M7SyntheticServer {
     #[must_use]
     pub fn with_games(mut self, games: crate::games::GamesLink) -> Self {
         self.games = Some(games);
+        self
+    }
+
+    /// Bridges local OpenXR/VR app text-field focus and floating keyboard edits
+    /// (`TEXT_INPUT_V1`, `text_input.sock`).
+    #[must_use]
+    pub fn with_text_input(mut self, server: snail_local_ipc::TextInputIpcServer) -> Self {
+        self.text_input = Some(server);
         self
     }
 
@@ -1143,6 +1154,9 @@ impl M7SyntheticServer {
         if self.games.is_some() {
             features = features.union(CapabilityFlags::GAME_LAUNCHER_V1);
         }
+        if self.text_input.is_some() {
+            features = features.union(CapabilityFlags::TEXT_INPUT_V1);
+        }
         if self.desktop.is_some() {
             features = features
                 .union(CapabilityFlags::DESKTOP_V1)
@@ -1333,6 +1347,13 @@ impl M7SyntheticServer {
                 )
             })
             .map(crate::games::GamesSession::new);
+        let text_input_session = self.text_input.is_some()
+            && snail_protocol::capability_negotiated(
+                version,
+                session.receiver.negotiated_features(),
+                CapabilityFlags::TEXT_INPUT_V1,
+            );
+        let mut sent_text_input_revision: Option<u64> = None;
         let overlay_ex_session = snail_protocol::capability_negotiated(
             version,
             session.receiver.negotiated_features(),
@@ -1818,6 +1839,44 @@ impl M7SyntheticServer {
                         }
                     }
                 }
+                if let Some(text_input) = &mut self.text_input {
+                    text_input.poll();
+                    if text_input_session {
+                        let snap = text_input.handle().snapshot();
+                        let should_send = match sent_text_input_revision {
+                            None => snap.open,
+                            Some(rev) => rev != snap.revision,
+                        };
+                        if should_send {
+                            sent_text_input_revision = Some(snap.revision);
+                            let sequence = Sequence::new(next_control_sequence.saturating_add(1));
+                            next_control_sequence = sequence.get();
+                            let message = Message::TextInputState(snail_protocol::TextInputState {
+                                sequence,
+                                session_id: snap.session_id,
+                                flags: snap.wire_flags(),
+                                text: &snap.text,
+                            });
+                            if let Err(err) = send_control(
+                                &mut session.control,
+                                Envelope {
+                                    version,
+                                    session_id: session.session_id,
+                                    message,
+                                },
+                                self.config.handshake_timeout,
+                                self.config.poll_interval,
+                            ) {
+                                eprintln!(
+                                    "snail-server: control closed sending text input state: {err}"
+                                );
+                                break SessionEndReason::ControlClosed;
+                            }
+                        } else if sent_text_input_revision.is_none() {
+                            sent_text_input_revision = Some(snap.revision);
+                        }
+                    }
+                }
                 let mut settings_request = None;
                 let mut body_command = None;
                 let mut tracking_command = None;
@@ -2108,6 +2167,23 @@ impl M7SyntheticServer {
                                             }
                                         } else if input_active || !event.pressed {
                                             let _ = virtual_keyboard.key(event.key, event.pressed);
+                                        }
+                                    } else {
+                                        invalid_control_frames =
+                                            invalid_control_frames.saturating_add(1);
+                                    }
+                                }
+                                Message::TextInputEvent(event) => {
+                                    if text_input_session {
+                                        if let Some(text_input) = &mut self.text_input {
+                                            let _ = text_input.handle().send_event(
+                                                snail_local_ipc::TextInputServerMessage {
+                                                    session_id: event.session_id,
+                                                    action: event.action,
+                                                    text: event.text.to_owned(),
+                                                },
+                                            );
+                                            text_input.poll();
                                         }
                                     } else {
                                         invalid_control_frames =

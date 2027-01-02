@@ -77,7 +77,7 @@ pub use fec_policy::FecPolicy;
 pub use frame_host::{
     ten_bit_requested_from_env, DesktopHostConfig, DynamicStreamConfig, DynamicStreamController,
     FrameBudgetStats, FrameHostConfig, FrameHostReport, FrameIpcHostService, HsaaRecordAction,
-    JitterAction, SswRecordAction,
+    JitterAction, SswRecordAction, DEFAULT_VR_DISCONNECT_GRACE,
 };
 pub use frame_rates::FrameRates;
 pub use hsaa_record::{

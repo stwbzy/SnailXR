@@ -27,6 +27,7 @@ mod wire;
 pub mod frame_ipc;
 pub mod input;
 pub mod mirror;
+pub mod text_input_ipc;
 
 pub use body::{
     body_flags, body_roles, BodySnapshot, BodyTrackerState, BODY_BLOCK_LEN, BODY_TRACKER_WIRE_LEN,
@@ -60,6 +61,11 @@ pub use input::{
 };
 pub use model::{InvalidationReason, PoseSource, PoseUpdate};
 pub use slot::{LatestPoseSlot, PublishResult, SlotError, SlotSnapshot, SlotStats};
+pub use text_input_ipc::{
+    TextInputAppMessage, TextInputBridgeHandle, TextInputFocusSnapshot, TextInputIpcClient,
+    TextInputIpcServer, TextInputServerMessage, TEXT_INPUT_HEADER_LEN, TEXT_INPUT_IPC_VERSION,
+    TEXT_INPUT_MAX_FRAME_LEN, TEXT_INPUT_SOCKET_NAME,
+};
 pub use uinput_gamepad::VirtualGamepad;
 pub use uinput_keyboard::VirtualKeyboard;
 pub use uinput_pointer::VirtualPointer;

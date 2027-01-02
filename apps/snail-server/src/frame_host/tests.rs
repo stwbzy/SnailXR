@@ -686,6 +686,7 @@ fn without_a_vr_app_a_desktop_session_streams_the_captured_monitor() {
             desktop: Some(DesktopHostConfig {
                 capture_socket,
                 link: Arc::clone(&link),
+                vr_disconnect_grace: Duration::from_millis(40),
             }),
             streamers: None,
         },
@@ -793,6 +794,94 @@ fn without_a_vr_app_a_desktop_session_streams_the_captured_monitor() {
 }
 
 #[test]
+fn brief_vr_session_reconnect_stays_immersive_without_flashing_desktop() {
+    let render_node = PathBuf::from("/dev/dri/renderD128");
+    if !render_node.exists() || snail_gpu::GpuDevice::create_external().is_err() {
+        return;
+    }
+    let dir = TempDir::new("snailxr_vr_grace", 0o700);
+    let capture_socket = dir.0.join("capture.sock");
+    let helper =
+        fake_capture_helper(snail_local_ipc::CaptureListener::bind(&capture_socket).unwrap());
+    let link = Arc::new(DesktopLink::default());
+    let pose_slot = Arc::new(LatestPoseInputSlot::default());
+    let mailbox = LiveVideoMailbox::default();
+    assert!(mailbox.activate_spatial_revision(1));
+    let ctrl =
+        DynamicStreamController::new_preconfirmed(SessionId::new(1), 320, 240, 90_000, 4_000_000)
+            .unwrap();
+    let frame_socket = dir.0.join("frame.sock");
+    let host = FrameIpcHostService::start(
+        FrameHostConfig {
+            frame_socket: frame_socket.clone(),
+            render_node,
+            initial_eye_width: 320,
+            initial_eye_height: 240,
+            refresh_millihz: 90_000,
+            bitrate_bps: 4_000_000,
+            codec: CodecId::AVC,
+            min_send_lead_ms: 10,
+            standalone_preconfirmed: true,
+            auto_drs: false,
+            resample_quality: ResampleQuality::BilinearCas,
+            auto_drs_min_scale_mille: 700,
+            auto_drs_max_scale_mille: 1_000,
+            desktop: Some(DesktopHostConfig {
+                capture_socket,
+                link: Arc::clone(&link),
+                vr_disconnect_grace: Duration::from_millis(350),
+            }),
+            streamers: None,
+        },
+        pose_slot.clone(),
+        mailbox.clone(),
+        Arc::clone(&ctrl),
+    )
+    .unwrap();
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Initial connection with no VR app enters desktop immediately.
+    link.set_session_desktop(true);
+    wait_for("initial desktop", &|| {
+        ctrl.active_config().content == StreamContent::Desktop { source_id: 42 }
+    });
+
+    // VR app connects -> switches to immersive.
+    let game1 = FrameIpcClient::connect_timeout(&frame_socket, Duration::from_secs(1)).unwrap();
+    wait_for("immersive mode", &|| {
+        ctrl.active_config().content == StreamContent::Immersive
+    });
+    let switches_before_handoff = host.report().desktop_switches;
+
+    // Brief disconnect + reconnect (e.g. Roblox recreating VkDevice/XrSession
+    // on experience join) MUST NOT flash back to desktop mode.
+    drop(game1);
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(ctrl.active_config().content, StreamContent::Immersive);
+    let game2 = FrameIpcClient::connect_timeout(&frame_socket, Duration::from_secs(1)).unwrap();
+    wait_for("second VR connection", &|| host.report().connections >= 2);
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(ctrl.active_config().content, StreamContent::Immersive);
+    assert_eq!(host.report().desktop_switches, switches_before_handoff);
+
+    // Real exit (staying disconnected past grace) returns cleanly to desktop.
+    drop(game2);
+    wait_for("desktop after grace expires", &|| {
+        ctrl.active_config().content == StreamContent::Desktop { source_id: 42 }
+    });
+    assert_eq!(host.report().desktop_switches, switches_before_handoff + 1);
+
+    let _ = host.shutdown().unwrap();
+    let _ = helper.join().unwrap();
+}
+
+#[test]
 fn the_desktop_layer_waits_ready_and_each_opening_starts_from_a_fresh_keyframe() {
     use snail_local_ipc::CaptureRequest;
     let render_node = PathBuf::from("/dev/dri/renderD128");
@@ -829,6 +918,7 @@ fn the_desktop_layer_waits_ready_and_each_opening_starts_from_a_fresh_keyframe()
             desktop: Some(DesktopHostConfig {
                 capture_socket,
                 link: Arc::clone(&link),
+                vr_disconnect_grace: Duration::from_millis(40),
             }),
             streamers: None,
         },

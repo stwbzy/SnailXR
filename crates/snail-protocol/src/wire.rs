@@ -10,7 +10,7 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"SNXR";
 pub const PROTOCOL_MAJOR: u16 = 0;
 
 /// Current backwards-compatible protocol revision.
-pub const PROTOCOL_MINOR: u16 = 31;
+pub const PROTOCOL_MINOR: u16 = 32;
 
 /// Oldest minor revision understood by this implementation.
 pub const MIN_PROTOCOL_MINOR: u16 = 1;
@@ -133,6 +133,9 @@ pub const TRANSPORT_AEAD_MINOR: u16 = 31;
 /// First minor where `ClientTelemetry` ends with the wait of a decoded frame
 /// and the time from its choice to the display.
 pub const PRESENT_TELEMETRY_MINOR: u16 = 31;
+
+/// First minor with bidirectional in-VR text input (`TextInputState`, `TextInputEvent`, `TEXT_INPUT_V1`).
+pub const TEXT_INPUT_MINOR: u16 = 32;
 
 /// Fixed bytes of [`crate::VideoNack`] before its shard indices.
 pub(crate) const VIDEO_NACK_HEADER_LEN: usize = 17;
@@ -481,6 +484,10 @@ pub enum MessageType {
     GameRequest = 57,
     /// [`crate::GameLaunchStatus`]
     GameLaunchStatus = 58,
+    /// [`crate::TextInputState`]
+    TextInputState = 59,
+    /// [`crate::TextInputEvent`]
+    TextInputEvent = 60,
 }
 
 impl MessageType {
@@ -545,6 +552,8 @@ impl MessageType {
             Message::GameIcon(_) => Self::GameIcon,
             Message::GameRequest(_) => Self::GameRequest,
             Message::GameLaunchStatus(_) => Self::GameLaunchStatus,
+            Message::TextInputState(_) => Self::TextInputState,
+            Message::TextInputEvent(_) => Self::TextInputEvent,
         }
     }
 
@@ -608,6 +617,8 @@ impl MessageType {
             56 => Some(Self::GameIcon),
             57 => Some(Self::GameRequest),
             58 => Some(Self::GameLaunchStatus),
+            59 => Some(Self::TextInputState),
+            60 => Some(Self::TextInputEvent),
             _ => None,
         }
     }
@@ -658,6 +669,7 @@ impl MessageType {
             Self::GameList | Self::GameIcon | Self::GameRequest | Self::GameLaunchStatus => {
                 GAME_LAUNCHER_MINOR
             }
+            Self::TextInputState | Self::TextInputEvent => TEXT_INPUT_MINOR,
             Self::ClipCommand | Self::StreamersStatus => STREAMERS_MINOR,
             Self::HeadsetOptics => OPTICS_MINOR,
             Self::HostTelemetry
@@ -701,6 +713,7 @@ impl MessageType {
             Self::GameList | Self::GameIcon | Self::GameRequest | Self::GameLaunchStatus => {
                 CapabilityFlags::GAME_LAUNCHER_V1
             }
+            Self::TextInputState | Self::TextInputEvent => CapabilityFlags::TEXT_INPUT_V1,
             Self::ClipCommand | Self::StreamersStatus => CapabilityFlags::STREAMERS_V1,
             Self::HeadsetOptics => CapabilityFlags::OPTICS_V1,
             Self::HostTelemetry

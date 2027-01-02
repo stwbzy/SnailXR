@@ -303,6 +303,9 @@ impl CapabilityFlags {
     /// Endpoint sends (server) or draws (headset) the flat pieces of a motion field,
     /// each moving as one (`v0.31`, RFC-0007 §2.5). Needs `SSW_HANDS_V1` too.
     pub const SSW_PANELS_V1: Self = Self(1 << 35);
+    /// Bidirectional in-VR text input (`TextInputState`, `TextInputEvent`; `v0.32`).
+    /// Lets OpenXR/VR applications summon SnailXR's floating 3D keyboard directly.
+    pub const TEXT_INPUT_V1: Self = Self(1 << 36);
 
     /// Builds flags while preserving unknown optional bits.
     pub const fn from_bits(bits: u64) -> Self {

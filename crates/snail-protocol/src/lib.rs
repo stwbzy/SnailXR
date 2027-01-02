@@ -19,6 +19,7 @@ mod codec_v23;
 mod codec_v26;
 mod codec_v27;
 mod codec_v30;
+mod codec_v32;
 mod desktop;
 mod discovery;
 pub mod fec;
@@ -30,6 +31,7 @@ mod pairing;
 mod settings;
 mod ssw;
 mod streamers;
+mod text_input;
 mod tracking;
 mod types;
 mod version;
@@ -109,6 +111,10 @@ pub use streamers::{
     CLIP_SECONDS_RANGE, KNOWN_CLIP_CODEC_BITS, MAX_CLIP_SECONDS, SPECTATOR_HEIGHTS,
     SPECTATOR_RESOLUTION_DEFAULT_INDEX, SPECTATOR_RESOLUTION_RANGE, SPECTATOR_VIEW_RANGE,
 };
+pub use text_input::{
+    TextInputAction, TextInputEvent, TextInputState, MAX_TEXT_INPUT_BYTES,
+    TEXT_INPUT_FLAG_MULTILINE, TEXT_INPUT_FLAG_OPEN, TEXT_INPUT_FLAG_PASSWORD,
+};
 pub use tracking::tracker_place;
 pub use tracking::{
     BodyPart, BodyProportions, ProportionEntry, ProportionSource, SlimeLink, SlimeReset,
@@ -166,6 +172,6 @@ pub use wire::{
     MOTION_FIELD_CHUNK_HEADER_LEN, SSW_MINOR, SSW_TELEMETRY_LEN,
 };
 pub use wire::{
-    GAME_LAUNCHER_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR, SSW_PANELS_MINOR, TRANSPORT_AEAD_MINOR,
-    WORKSPACES_MINOR,
+    GAME_LAUNCHER_MINOR, SSW_DEPTH_MINOR, SSW_HANDS_MINOR, SSW_PANELS_MINOR, TEXT_INPUT_MINOR,
+    TRANSPORT_AEAD_MINOR, WORKSPACES_MINOR,
 };
