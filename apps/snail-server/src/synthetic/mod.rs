@@ -652,6 +652,7 @@ impl M7SyntheticServer {
                     ctrl.clear_headset_session();
                 }
                 run.mailbox.set_ssw_peer(false);
+                run.mailbox.set_bitrate_limit(None);
                 run.bridge.end(run.sink.as_tracking_sink_mut());
             }
             match result {
@@ -1649,6 +1650,11 @@ impl M7SyntheticServer {
         let mut last_live_frame_id = None;
         let mut pending_live_frame: Option<crate::LiveEncodedFrame> = None;
         let mut fec_policy = crate::fec_policy::FecPolicy::new();
+        let mut link_brake = (!self.wired_session && crate::link_brake::enabled_from_env())
+            .then(crate::LinkBrake::default);
+        if let Some(run) = live.as_ref() {
+            run.mailbox.set_bitrate_limit(None);
+        }
         let mut last_telemetry_at = Instant::now();
         let mut last_telemetry_frames = 0_u64;
         let mut video_bytes_sent = 0_u64;
@@ -2381,6 +2387,10 @@ impl M7SyntheticServer {
                             .then_some(receiver.mapping.uncertainty_ns)
                             .flatten(),
                         clock_samples_slow: receiver.clock_outliers_rejected,
+                        queue_ms: link_brake
+                            .as_ref()
+                            .map_or(0, |brake| (brake.queue_ns() / 1_000_000) as u32),
+                        brake_bps: link_brake.as_ref().and_then(crate::LinkBrake::limit_bps),
                     });
                 }
                 if overlay_ex_session && last_telemetry_at.elapsed() >= Duration::from_secs(1) {
@@ -2660,6 +2670,29 @@ impl M7SyntheticServer {
                             if let Some(fb) = session.receiver.latest_video_feedback() {
                                 fec_policy.observe(fb);
                                 if let Some(live_run) = live.as_ref() {
+                                    if let (Some(brake), Some(ctrl)) =
+                                        (link_brake.as_mut(), &dynamic_ctrl)
+                                    {
+                                        let event = brake.observe(
+                                            fb,
+                                            ctrl.active_config().bitrate_bps,
+                                            self.clock.now()?.as_nanos(),
+                                        );
+                                        live_run.mailbox.set_bitrate_limit(brake.limit_bps());
+                                        match event {
+                                            Some(crate::BrakeEvent::On {
+                                                limit_bps,
+                                                queue_ms,
+                                            }) => println!(
+                                                "LINK brake on: {:.1}Mbps ({queue_ms} ms of queue)",
+                                                f64::from(limit_bps) / 1e6
+                                            ),
+                                            Some(crate::BrakeEvent::Off) => {
+                                                println!("LINK brake off");
+                                            }
+                                            None => {}
+                                        }
+                                    }
                                     if let Some(ref fb_slot) = live_run.link_feedback {
                                         if let Ok(mut guard) = fb_slot.try_lock() {
                                             *guard = Some((fb, self.keep_for_nack));
@@ -2968,6 +3001,7 @@ impl M7SyntheticServer {
                                         .ok_or(ServerError::FrameIdExhausted)?;
                                     if let Some(peer) = session.receiver.realtime_peer() {
                                         let tx_started = Instant::now();
+                                        let sent_from = self.clock.now()?;
                                         let use_compact_fec = session
                                             .receiver
                                             .negotiated_features()
@@ -3018,6 +3052,18 @@ impl M7SyntheticServer {
                                         video_pacing_sleeps += outcome.pacing_sleeps;
                                         live_video.expired_packets += outcome.expired;
                                         live_video.revoked_packets += outcome.revoked;
+                                        if let Some(brake) = link_brake.as_mut() {
+                                            let packets = outcome
+                                                .next_sequence
+                                                .get()
+                                                .wrapping_sub(next_video_sequence.get());
+                                            brake.sent(
+                                                active_stream_id.get(),
+                                                u64::from(packets),
+                                                frame.bytes.len(),
+                                                sent_from.as_nanos(),
+                                            );
+                                        }
                                         next_video_sequence = outcome.next_sequence;
                                         last_avc_send = Some(Instant::now());
                                         if outcome.abandoned == 0

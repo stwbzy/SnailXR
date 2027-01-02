@@ -3867,7 +3867,7 @@ fn run_frame_host_worker(
                 session.set_foveation(foveation);
                 if session.supports_rc_bitrate() {
                     let rate = StreamRate {
-                        bitrate_bps: session.bitrate_bps(),
+                        bitrate_bps: mailbox.limited_bitrate(session.bitrate_bps()),
                         fps_num: session.fps_num(),
                         saving: controller.vr_fps_capped(),
                     };
@@ -4182,6 +4182,8 @@ fn run_frame_host_worker(
                             last_published_frame.is_none() || mailbox.take_idr_request();
                         let idle_encode_started = Instant::now();
                         session.set_foveation(controller.active_config().foveation);
+                        let rate = mailbox.limited_bitrate(session.rc_bitrate_bps());
+                        follow_rate(&mut session, rate);
                         match session.compose_and_encode_composited_gop(
                             opt_l.as_ref(),
                             opt_r.as_ref(),
@@ -4803,6 +4805,21 @@ fn desktop_refresh(immersive_millihz: u32, capture: Option<&DesktopCapture>) -> 
     }
 }
 
+/// Keeps frames that are not the game's within the limit of the network. A
+/// change under 5 % is not worth telling the encoder.
+fn follow_rate(session: &mut ZeroCopyVideoSession, rate_bps: u32) {
+    let current = session.rc_bitrate_bps();
+    let nominal = rate_bps == session.bitrate_bps();
+    if session.supports_rc_bitrate()
+        && rate_bps != current
+        && (nominal || rate_bps.abs_diff(current) > current / 20)
+    {
+        if let Err(error) = session.set_rc_bitrate_bps(rate_bps) {
+            eprintln!("frame host: bitrate limit: {error}");
+        }
+    }
+}
+
 /// Encodes and publishes one desktop frame. False when it must be retried
 /// (stream not confirmed yet, no headset pose, encoder error).
 #[allow(clippy::too_many_arguments)]
@@ -4849,6 +4866,8 @@ fn encode_desktop_frame(
     };
     let started = Instant::now();
     session.set_foveation(controller.active_config().foveation);
+    let rate = mailbox.limited_bitrate(session.bitrate_bps());
+    follow_rate(session, rate);
     match session.compose_and_encode_composited_gop(
         None,
         None,

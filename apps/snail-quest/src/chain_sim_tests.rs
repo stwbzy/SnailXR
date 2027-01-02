@@ -14,7 +14,7 @@ use snail_protocol::{
     encode_frame_metadata, fec, FrameFlags, FrameMetadata, Sequence, StreamId, VideoFeedback,
     VideoShardPacket, FRAME_METADATA_LEN, MAX_VIDEO_SHARD_BYTES,
 };
-use snail_server::FecPolicy;
+use snail_server::{FecPolicy, LinkBrake};
 
 use crate::video::{AssemblerConfig, AssemblyUpdate, SyntheticAssembler, MAX_PCVR_FRAME_BYTES};
 
@@ -44,25 +44,42 @@ struct Scenario {
     /// Drops this frame whole, to see whether the picture comes back.
     lost_frame: Option<u64>,
     seed: u64,
+    brake: bool,
 }
 
 /// Everything after [`LIMIT_AT_NS`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Outcome {
     shown_per_second: f64,
     longest_freeze_ms: u64,
     keyframes: u64,
     sent_mbps: f64,
+    /// Source to shown, 95 % of the frames.
+    p95_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Event {
     StartFrame(u64),
-    Send { frame: u64, shard: u16 },
-    Arrive { frame: u64, shard: u16 },
-    Request { last_good: u64 },
+    Send {
+        frame: u64,
+        shard: u16,
+    },
+    Arrive {
+        frame: u64,
+        shard: u16,
+    },
+    Request {
+        last_good: u64,
+    },
     Tick,
     Feedback,
+    Report {
+        expected: u64,
+        received: u64,
+        at: u64,
+        number: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -71,6 +88,37 @@ struct Sent {
     total: usize,
     data: u16,
     parity: u16,
+    /// Packets sent before this frame.
+    first_packet: u64,
+}
+
+/// The encoder as `vq_bench` shows it: after each change of bitrate the frames
+/// are up to half again too big for a while, and always a little. Raises wait
+/// as in `frame_host/budget.rs`.
+struct Encoder {
+    rate_bps: f32,
+    changed_at: u64,
+}
+
+impl Encoder {
+    /// Share of the full size that the next frame has.
+    fn next(&mut self, wanted_bps: f32, limit_bps: Option<u32>, now: u64) -> f32 {
+        let rate = limit_bps.map_or(wanted_bps, |limit| wanted_bps.min(limit as f32));
+        let change = rate / self.rate_bps - 1.0;
+        let held = change > 0.0 && now - self.changed_at < 500 * MS;
+        if (change.abs() >= 0.05 || (change != 0.0 && rate == wanted_bps)) && !held {
+            self.rate_bps = rate;
+            self.changed_at = now;
+        }
+        let limited = self.rate_bps < wanted_bps || self.changed_at > 0;
+        let excess = if limited {
+            let frames = (now - self.changed_at) as f32 / FRAME_NS as f32;
+            0.1 + 0.4 * (1.0 - frames / 20.0).max(0.0)
+        } else {
+            0.0
+        };
+        self.rate_bps / wanted_bps * (1.0 + excess)
+    }
 }
 
 /// The reference chain as the network thread of the headset follows it.
@@ -82,6 +130,7 @@ struct Decoder {
     last_completed: u64,
     last_good: u64,
     shown_at: Vec<u64>,
+    delays: Vec<u64>,
 }
 
 impl Decoder {
@@ -112,6 +161,9 @@ impl Decoder {
             } else {
                 self.last_good = id;
                 self.shown_at.push(now);
+                if now >= LIMIT_AT_NS {
+                    self.delays.push(now - start_of(id));
+                }
             }
         }
         let retry =
@@ -157,7 +209,14 @@ fn run(scenario: Scenario) -> Outcome {
     let mut decoder = Decoder::default();
     let mut force_keyframe = true;
     let mut last_keyframe: Option<(u64, u64)> = None;
-    let (mut expected, mut lost, mut feedbacks) = (0_u64, 0_u64, 0_u32);
+    let mut brake = LinkBrake::default();
+    let mut encoder = Encoder {
+        rate_bps: (scenario.frame_bytes * 8 * 72) as f32,
+        changed_at: 0,
+    };
+    // As the headset counts them: up to the newest packet it has seen.
+    let (mut expected, mut received, mut feedbacks) = (0_u64, 0_u64, 0_u32);
+    let mut packets_sent = 0_u64;
     let (mut keyframes, mut bytes_after) = (0_u64, 0_u64);
 
     let mut events = BinaryHeap::new();
@@ -181,13 +240,16 @@ fn run(scenario: Scenario) -> Outcome {
         match event {
             Event::StartFrame(frame) => {
                 let keyframe = std::mem::take(&mut force_keyframe);
-                let total = FRAME_METADATA_LEN
-                    + if keyframe {
-                        last_keyframe = Some((frame, now));
-                        scenario.keyframe_bytes
-                    } else {
-                        scenario.frame_bytes
-                    };
+                let nominal = if keyframe {
+                    last_keyframe = Some((frame, now));
+                    scenario.keyframe_bytes
+                } else {
+                    scenario.frame_bytes
+                };
+                let wanted_bps = (scenario.frame_bytes * 8 * 72) as u32;
+                let limit = brake.limit_bps().filter(|_| scenario.brake);
+                let share = encoder.next(wanted_bps as f32, limit, now);
+                let total = FRAME_METADATA_LEN + (nominal as f32 * share) as usize;
                 let data = total.div_ceil(MAX_VIDEO_SHARD_BYTES) as u16;
                 let parity = fec::parity_count_for(data, policy.ratio_permille());
                 sent[frame as usize] = Sent {
@@ -195,7 +257,10 @@ fn run(scenario: Scenario) -> Outcome {
                     total,
                     data,
                     parity,
+                    first_packet: packets_sent,
                 };
+                packets_sent += u64::from(data + parity);
+                brake.sent(1, u64::from(data + parity), total, now);
                 if now >= LIMIT_AT_NS {
                     keyframes += u64::from(keyframe);
                     bytes_after += total as u64;
@@ -214,13 +279,11 @@ fn run(scenario: Scenario) -> Outcome {
                 }
             }
             Event::Send { frame, shard } => {
-                expected += 1;
                 let arrival = down
                     .send(now, MAX_VIDEO_SHARD_BYTES + 100)
                     .filter(|_| scenario.lost_frame != Some(frame));
-                match arrival {
-                    Some(at) => push(&mut events, at, Event::Arrive { frame, shard }),
-                    None => lost += 1,
+                if let Some(at) = arrival {
+                    push(&mut events, at, Event::Arrive { frame, shard });
                 }
             }
             Event::Arrive { frame, shard } => {
@@ -229,7 +292,10 @@ fn run(scenario: Scenario) -> Outcome {
                     total,
                     data,
                     parity,
+                    first_packet,
                 } = sent[frame as usize];
+                expected = expected.max(first_packet + u64::from(shard) + 1);
+                received += 1;
                 let flags = if keyframe {
                     FrameFlags::KEYFRAME.union(FrameFlags::REFERENCE_FRAME)
                 } else {
@@ -289,20 +355,48 @@ fn run(scenario: Scenario) -> Outcome {
             }
             Event::Feedback => {
                 feedbacks += 1;
-                policy.observe(VideoFeedback {
-                    sequence: Sequence::new(feedbacks),
+                if let Some(at) = up.send(now, 100) {
+                    let report = Event::Report {
+                        expected,
+                        received,
+                        at: now,
+                        number: feedbacks,
+                    };
+                    push(&mut events, at, report);
+                }
+                push(&mut events, now + FEEDBACK_NS, Event::Feedback);
+            }
+            Event::Report {
+                expected,
+                received,
+                at,
+                number,
+            } => {
+                let feedback = VideoFeedback {
+                    sequence: Sequence::new(number),
                     stream_id: stream,
-                    observed_time: headset(now),
+                    observed_time: headset(at),
                     expected_packets: expected,
-                    received_packets: expected - lost,
-                    packet_shortfall: lost,
+                    received_packets: received,
+                    packet_shortfall: expected - received,
                     duplicate_packets: 0,
                     reordered_packets: 0,
                     completed_frames: 0,
                     dropped_frames: 0,
                     maximum_sequence_gap: 0,
-                });
-                push(&mut events, now + FEEDBACK_NS, Event::Feedback);
+                };
+                policy.observe(feedback);
+                let wanted_bps = (scenario.frame_bytes * 8 * 72) as u32;
+                let before = brake.limit_bps();
+                brake.observe(feedback, wanted_bps, now);
+                if std::env::var_os("TRAZA").is_some() && before != brake.limit_bps() {
+                    println!(
+                        "{:>6} ms queue {:>3} ms limit {:?}",
+                        now / MS,
+                        brake.queue_ns() / MS,
+                        brake.limit_bps().map(|bps| bps / 1_000_000)
+                    );
+                }
             }
         }
         let lost_reference = assembler.report().reference_loss_events > losses_before;
@@ -321,6 +415,8 @@ fn run(scenario: Scenario) -> Outcome {
         }
     }
 
+    decoder.delays.sort_unstable();
+    let p95 = decoder.delays.len().saturating_sub(1) * 95 / 100;
     let after = (end - LIMIT_AT_NS) as f64 / 1e9;
     let shown: Vec<u64> = std::iter::once(LIMIT_AT_NS)
         .chain(decoder.shown_at.into_iter().filter(|at| *at > LIMIT_AT_NS))
@@ -331,6 +427,7 @@ fn run(scenario: Scenario) -> Outcome {
         longest_freeze_ms: shown.windows(2).map(|w| w[1] - w[0]).max().unwrap() / MS,
         keyframes,
         sent_mbps: bytes_after as f64 * 8.0 / 1e6 / after,
+        p95_ms: decoder.delays.get(p95).map_or(0, |ns| ns / MS),
     }
 }
 
@@ -342,6 +439,7 @@ fn benchmark(network: &'static str) -> Scenario {
         seconds: 10,
         lost_frame: None,
         seed: 7,
+        brake: true,
     }
 }
 
@@ -370,37 +468,81 @@ fn a_lost_frame_on_a_narrow_network_is_a_blink() {
     }
 }
 
+/// Half a second to notice and empty the queue, instead of never coming back.
+#[test]
+fn a_network_narrower_than_the_video_stops_it_once_and_briefly() {
+    for (network, longest_ms) in [
+        ("ancho-110", 50),
+        ("ancho-90", 200),
+        ("ancho-60", 700),
+        ("ancho-30", 900),
+        ("ancho-10", 1_000),
+    ] {
+        let outcome = run(Scenario {
+            keyframe_bytes: CAPPED_KEYFRAME,
+            seconds: 12,
+            ..benchmark(network)
+        });
+        assert!(
+            outcome.longest_freeze_ms <= longest_ms,
+            "{network}: {outcome:?}"
+        );
+        assert!(outcome.shown_per_second > 60.0, "{network}: {outcome:?}");
+    }
+}
+
+/// Loss without a queue, or distance, is not a reason to send less.
+#[test]
+fn the_brake_stays_off_on_a_wide_network() {
+    for network in ["limpia", "perdida-1", "rafagas", "lejos", "retraso-60"] {
+        let [with, without] = [true, false].map(|brake| {
+            run(Scenario {
+                brake,
+                keyframe_bytes: CAPPED_KEYFRAME,
+                ..benchmark(network)
+            })
+        });
+        assert_eq!(with, without, "{network}");
+    }
+}
+
 #[test]
 #[ignore = "prints a table"]
 fn table() {
-    println!("network     kB   lost   shown/s  freeze ms (mean)  keyframes  sent Mbps");
-    for network in ["perdida-1", "rafagas", "ancho-150", "ancho-110", "ancho-60"] {
-        for (keyframe_bytes, lost_frame) in [
-            (1_190_000, None),
-            (CAPPED_KEYFRAME, None),
-            (1_190_000, Some(300)),
-            (CAPPED_KEYFRAME, Some(300)),
-        ] {
-            let runs: Vec<Outcome> = (1..=6)
+    println!("network       brake  shown/s  freeze ms (mean, worst)  keyframes  sent Mbps  p95 ms");
+    let networks: Vec<String> = std::env::var("REDES").map_or_else(
+        |_| {
+            network_lab::link::PROFILES
+                .iter()
+                .map(|profile| profile.name.to_owned())
+                .collect()
+        },
+        |names| names.split(',').map(str::to_owned).collect(),
+    );
+    for network in &networks {
+        for brake in [false, true] {
+            let runs: Vec<Outcome> = (1..=3)
                 .map(|seed| {
                     run(Scenario {
-                        lost_frame,
-                        keyframe_bytes,
                         seed,
-                        ..benchmark(network)
+                        brake,
+                        keyframe_bytes: CAPPED_KEYFRAME,
+                        seconds: 20,
+                        ..benchmark(profile(network).expect("profile exists").name)
                     })
                 })
                 .collect();
             let mean =
                 |of: fn(&Outcome) -> f64| runs.iter().map(of).sum::<f64>() / runs.len() as f64;
             println!(
-                "{network:<11} {:<4} {:<5} {:>8.1} {:>17.0} {:>10.1} {:>10.1}",
-                keyframe_bytes / 1_000,
-                lost_frame.is_some(),
+                "{network:<14} {:<5} {:>7.1} {:>12.0} {:>6} {:>14.1} {:>10.1} {:>7.0}",
+                if brake { "si" } else { "no" },
                 mean(|one| one.shown_per_second),
                 mean(|one| one.longest_freeze_ms as f64),
+                runs.iter().map(|one| one.longest_freeze_ms).max().unwrap(),
                 mean(|one| one.keyframes as f64),
                 mean(|one| one.sent_mbps),
+                mean(|one| one.p95_ms as f64),
             );
         }
     }

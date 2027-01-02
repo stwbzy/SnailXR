@@ -1,7 +1,7 @@
 # Red estable: plan
 
 2027-01-01 · Base revisada: `main` @ `cfa1421` (0.4.1, la versión medida). Rama `feat/red-estable` (local, sin instalar).
-**Hecho: RED-1, RED-2 y el simulador de RED-0. Falta medir en el visor.** El freno de emergencia está aprobado (2027-01-01).
+**Hecho: RED-1, RED-2, RED-3 y el simulador de RED-0. Falta medir en el visor.** El freno de emergencia está aprobado (2027-01-01).
 Datos: `~/Documentos/SnailXR_comparativa/resultados/`, rondas 1 y 2 (HEVC, 100 Mbps, 72 Hz, `abr=off`).
 
 ## Qué falla y por qué
@@ -172,3 +172,38 @@ La meta de 150 Mbps se cumple en el simulador. La de 110 y 60 no: se envía más
 nunca. Eso es RED-3.
 
 Para más adelante: `recover_from` (E4) evita el keyframe, pero solo existe en AV1 y pide un cambio de protocolo.
+
+### RED-3 · Freno de emergencia
+Solo servidor (`link_brake.rs`), con `abr` encendido o apagado. `SNAILXR_LINK_BRAKE=off` lo quita.
+- **Medida:** antigüedad del paquete más viejo enviado que el visor aún no ha visto, menos el mínimo de los últimos
+  10 s. Sale de `VideoFeedback` (cada 200 ms), sin cambiar el protocolo ni esperar fotogramas completos.
+- **Frena** con más de 45 ms de cola en dos avisos, o 90 en uno: baja a la mitad de lo que llega hasta vaciarla, sigue
+  al 85 % y sube poco a poco. Si vuelve a chocar, espera el doble antes de tantear (2 a 30 s). Mínimo, 5 Mbps.
+- **No frena** por pérdida sin cola ni por lejanía: si al bajar el retraso sigue igual, es que el camino es más largo.
+- El límite cuenta vídeo sin paridad ni cabeceras, con la proporción real de cada momento. Tu bitrate no cambia: el
+  freno solo limita al codificador por debajo.
+- `TELEM` añade `queue=` y `brake=`; el registro dice `LINK brake on/off`.
+
+**Fallo encontrado en el codificador:** en HEVC, al cambiar el bitrate el driver (iHD) reinicia su control y el primer
+fotograma pesaba 1120 kB con un presupuesto de 83. Además solo lee el tope de tamaño en ese momento, así que el de los
+keyframes se perdía. Ahora todos los fotogramas llevan el tope: 87 kB. También pasaba con el reparto por fotograma
+cuando cambian los fps del juego. Ese fotograma tarda unos 7 ms más en codificarse.
+
+Simulador, 17 s tras el cambio, media de 3 semillas, con el exceso medido del codificador (hasta 50 % tras un cambio):
+
+| Red | Sin freno: img/s, parada | Con freno: img/s, parada |
+|---|---|---|
+| 110 Mbps | 11,9 · 14 s | 72,0 · 0,02 s |
+| 90 Mbps | 1,6 · 16 s | 71,4 · 0,12 s |
+| 60 Mbps | 0,5 · 17 s | 70,3 · 0,40 s |
+| 30 Mbps | 0 · 17 s | 69,7 · 0,65 s |
+| 10 Mbps | 0 · 17 s | 68,6 · 0,91 s |
+| 40 Mbps, 2 s de cada 5 | 37,6 · 2,1 s | 66,3 · 0,65 s |
+| Limpia, con pérdida o lejos | | igual, el freno no salta |
+
+**Cambios sobre el plan:**
+- El suelo del bitrate automático se queda en un cuarto del pedido. También baja por pérdida suelta, y con 8 Mbps de
+  suelo una red con ruido acabaría en muy mala calidad sin motivo. Por debajo ya actúa el freno.
+- Solo VA-API (Intel y AMD). NVENC y Vulkan Video no tienen un bitrate de control aparte: ahí mide y avisa, no limita.
+
+**Queda por ver en el visor:** la red del simulador es un modelo con 120 ms de cola, no una grabación.

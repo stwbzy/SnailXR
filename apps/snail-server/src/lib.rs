@@ -22,6 +22,7 @@ pub mod hand_predict;
 pub mod host_telemetry;
 mod hsaa_record;
 mod keyboard_layout;
+mod link_brake;
 mod live_video;
 pub mod meta_body;
 mod metrics;
@@ -84,6 +85,7 @@ pub use hsaa_record::{
     HsaaRecordFrame, HsaaRecordPhase, HsaaRecordRequest, HsaaRecordStatus, HsaaRecorder,
     DEFAULT_HSAA_RECORD_SECONDS, HSAA_RECORDING_MAGIC, HSAA_RECORD_QUEUE, MAX_HSAA_RECORD_SECONDS,
 };
+pub use link_brake::{BrakeEvent, LinkBrake};
 pub use live_video::{
     LinkHealth, LiveEncodedFrame, LiveMailboxReport, LiveVideoMailbox, LiveVideoReport,
 };

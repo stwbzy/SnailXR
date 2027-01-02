@@ -55,6 +55,9 @@ pub struct LinkHealth {
     pub clock_uncertainty_ns: Option<u64>,
     /// Clock samples too slow to improve the mapping.
     pub clock_samples_slow: u64,
+    /// Time in the queue of the network, and the limit of the emergency brake.
+    pub queue_ms: u32,
+    pub brake_bps: Option<u32>,
 }
 
 impl LinkHealth {
@@ -64,12 +67,17 @@ impl LinkHealth {
             || "None".to_owned(),
             |ns| format!("{:.1}ms", ns as f64 / 1e6),
         );
+        let brake = self.brake_bps.map_or_else(
+            || "off".to_owned(),
+            |bps| format!("{:.1}M", f64::from(bps) / 1e6),
+        );
         format!(
-            "idr=(sent={} asked={} held={}) clock=(unc={clock} slow={})",
+            "idr=(sent={} asked={} held={}) clock=(unc={clock} slow={}) queue={}ms brake={brake}",
             self.keyframes_sent,
             self.keyframe_requests,
             self.keyframe_requests_held,
             self.clock_samples_slow,
+            self.queue_ms,
         )
     }
 }
@@ -92,6 +100,8 @@ struct Inner {
     /// Setting 53.
     phase_sync: AtomicBool,
     link_health: Mutex<LinkHealth>,
+    /// Zero without a limit.
+    bitrate_limit_bps: AtomicU32,
     ssw: SswShared,
 }
 
@@ -456,6 +466,22 @@ impl LiveVideoMailbox {
             .then_some(field)
     }
 
+    /// Most the encoder may use now, whatever bitrate was asked for
+    /// (`LinkBrake`; network thread → encoder).
+    pub fn set_bitrate_limit(&self, limit_bps: Option<u32>) {
+        self.0
+            .bitrate_limit_bps
+            .store(limit_bps.unwrap_or(0), Ordering::Release);
+    }
+
+    /// `bitrate_bps`, or less while the network cannot carry it.
+    pub fn limited_bitrate(&self, bitrate_bps: u32) -> u32 {
+        match self.0.bitrate_limit_bps.load(Ordering::Acquire) {
+            0 => bitrate_bps,
+            limit_bps => bitrate_bps.min(limit_bps),
+        }
+    }
+
     /// Latest state of the link (network thread → console).
     pub fn set_link_health(&self, health: LinkHealth) {
         if let Ok(mut slot) = self.0.link_health.lock() {
@@ -794,6 +820,17 @@ pub(crate) mod tests {
             payload: vec![0x84],
             coarsened: 0,
         }
+    }
+
+    #[test]
+    fn the_limit_of_the_network_only_lowers_the_bitrate() {
+        let mailbox = LiveVideoMailbox::default();
+        assert_eq!(mailbox.limited_bitrate(100), 100);
+        mailbox.set_bitrate_limit(Some(40));
+        assert_eq!(mailbox.limited_bitrate(100), 40);
+        assert_eq!(mailbox.limited_bitrate(30), 30);
+        mailbox.set_bitrate_limit(None);
+        assert_eq!(mailbox.limited_bitrate(100), 100);
     }
 
     #[test]

@@ -118,6 +118,41 @@ pub const PROFILES: &[LinkProfile] = &[
     narrow("ancho-110", &[GOOD_START, step(110)]),
     narrow("ancho-60", &[GOOD_START, step(60)]),
     narrow("ancho-30", &[GOOD_START, step(30)]),
+    narrow("ancho-90", &[GOOD_START, step(90)]),
+    narrow("ancho-10", &[GOOD_START, step(10)]),
+    LinkProfile {
+        name: "va-y-viene",
+        description: "40 Mbps for 2 s of every 5",
+        repeat_ms: 5_000,
+        ..narrow("", &[GOOD_START, step(40)])
+    },
+    LinkProfile {
+        name: "corte",
+        description: "300 ms of almost nothing every 5 s, as a radio scan",
+        rate: &[
+            RateStep {
+                at_ms: 0,
+                mbps: 900,
+            },
+            RateStep {
+                at_ms: 4_000,
+                mbps: 1,
+            },
+            RateStep {
+                at_ms: 4_300,
+                mbps: 900,
+            },
+        ],
+        repeat_ms: 5_000,
+        queue_ms: 400,
+        ..CLEAN
+    },
+    LinkProfile {
+        name: "retraso-60",
+        description: "60 ms away, but wide",
+        base_delay_us: 60_000,
+        ..CLEAN
+    },
 ];
 
 const GOOD_START: RateStep = RateStep {

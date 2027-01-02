@@ -2693,7 +2693,10 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
         quality.quality_level = enc->quality_level;
         submit_misc(enc, VAEncMiscParameterTypeQualityLevel, &quality, sizeof(quality));
     }
-    /* The driver keeps the last cap, so with either one every picture has its own. */
+    /* The driver only reads the cap when its rate control starts again, at the
+     * first picture and at every change of bitrate, and that first picture is
+     * the one that grows: 1100 kB for a budget of 80. So every picture carries
+     * the cap, not only the keyframes. */
     if ((enc->max_frame_percent || enc->max_keyframe_percent) && enc->fps_num) {
         VAEncMiscParameterBufferMaxFrameSize cap;
         memset(&cap, 0, sizeof(cap));
@@ -2705,8 +2708,9 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
-        uint32_t percent = is_idr ? enc->max_keyframe_percent : enc->max_frame_percent;
-        if (percent == 0u) percent = 2000u; /* out of the way */
+        uint32_t percent = (is_idr && enc->max_keyframe_percent) || !enc->max_frame_percent
+                               ? enc->max_keyframe_percent
+                               : enc->max_frame_percent;
         uint64_t bits = (uint64_t)(enc->rc_bitrate_bps / enc->fps_num) * percent / 100u;
         cap.max_frame_size = bits > UINT32_MAX ? UINT32_MAX : (uint32_t)bits;
         submit_misc(enc, VAEncMiscParameterTypeMaxFrameSize, &cap, sizeof(cap));
