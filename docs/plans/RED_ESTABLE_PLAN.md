@@ -229,6 +229,9 @@ fotogramas perdidos, y el freno tardó 17 s en soltar. El perfil `prueba-20` del
 A cambio, mientras tantea menos, el vídeo usa algo menos de la red estrecha (ancho de 60 Mbps: 45 en vez de 48).
 En `va-y-viene` salen 67,3 img/s y 6 keyframes, en vez de 68,0 y 5.
 
+**Visor, una pasada con cada uno, 30 s a 20 Mbps:** de 90 fotogramas perdidos en 4 rachas a 27 (25 en el primer
+segundo y dos sueltos); el freno suelta 3 s después de volver la red, antes 17. Con 1, 2 y 5 % de pérdida: 0, 1 y 1.
+
 ### RED-4 · Paridad y reenvío
 - **Paridad Reed-Solomon** (`fec_rs`, `REED_SOLOMON_VIDEO_FEC`): bloques intercalados de unos 64 trozos; cada trozo de
   paridad sustituye a cualquiera de su bloque. Encendida si las dos partes la conocen; `SNAILXR_REED_SOLOMON=0` la quita
