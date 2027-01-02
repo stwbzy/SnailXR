@@ -784,7 +784,9 @@ pub(crate) fn locate_action_space_in_stage(
                     if let Ok(pose) = composed.to_pose() {
                         let mut position = pose.position;
                         if base_sample.validity.position.is_valid() {
-                            for (coord, delta) in position.iter_mut().zip(tracking.space_drag_offset) {
+                            for (coord, delta) in
+                                position.iter_mut().zip(tracking.space_drag_offset)
+                            {
                                 *coord += delta;
                             }
                         }

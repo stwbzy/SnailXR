@@ -287,7 +287,8 @@ pub(super) fn head_with_provenance(
             return Ok(session.ipc.latest_tracking().map(|snap| {
                 let mut head = snap.head;
                 if head.validity.position.is_valid() {
-                    for (coord, delta) in head.pose.position.iter_mut().zip(snap.space_drag_offset) {
+                    for (coord, delta) in head.pose.position.iter_mut().zip(snap.space_drag_offset)
+                    {
                         *coord += delta;
                     }
                 }

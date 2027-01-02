@@ -712,8 +712,7 @@ mod tests {
         assert!(pose.position[0] > 0.8 + diameter * 0.5);
         // Sits near the top-right corner, well above the workspace dock.
         assert!(
-            pose.position[1] - diameter * 0.5
-                > super::super::workspace_dock::DOCK_HEIGHT_M * 0.5
+            pose.position[1] - diameter * 0.5 > super::super::workspace_dock::DOCK_HEIGHT_M * 0.5
         );
         assert!((BUBBLE_MIN_DIAMETER_M..=BUBBLE_MAX_DIAMETER_M).contains(&diameter));
 
@@ -732,8 +731,7 @@ mod tests {
         assert!(cpose.position[0] > edge_x);
         assert!(cpose.position[2] > edge_z);
         assert!(
-            cpose.position[1] - cdiameter * 0.5
-                > super::super::workspace_dock::DOCK_HEIGHT_M * 0.5
+            cpose.position[1] - cdiameter * 0.5 > super::super::workspace_dock::DOCK_HEIGHT_M * 0.5
         );
         // Orientation turns inward toward the user (negative yaw around Y).
         assert!(cpose.orientation[1] < -0.1);
