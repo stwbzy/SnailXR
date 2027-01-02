@@ -2223,7 +2223,7 @@ impl RowId {
             }
             Self::Version => {
                 view.control = Control::Fact {
-                    value: env!("CARGO_PKG_VERSION").to_owned(),
+                    value: crate::APP_VERSION.to_owned(),
                     warn: false,
                 };
                 name(T::Version, T::ArpaVersionSub, T::ArpaVersionHelp)

@@ -9,6 +9,7 @@ def defaultVersionName = "0.4.1"
 def defaultVersionCode = 48
 
 def envValue = { String name -> System.getenv(name) ?: "" }
+def resolvedVersionName = envValue("SNAILXR_VERSION_NAME") ?: defaultVersionName
 
 // Firma de release solo desde el entorno: el keystore nunca vive en el repo.
 // Sin estas variables, assembleRelease produce un APK sin firmar.
@@ -46,7 +47,7 @@ android {
         minSdk 29
         targetSdk 34
         versionCode((envValue("SNAILXR_VERSION_CODE") ?: defaultVersionCode.toString()).toInteger())
-        versionName(envValue("SNAILXR_VERSION_NAME") ?: defaultVersionName)
+        versionName(resolvedVersionName)
         ndk {
             abiFilters "arm64-v8a"
         }
@@ -133,6 +134,7 @@ def registerRustBuild = { String variant, String cargoProfile ->
         def llvmAr = new File(toolchain, "llvm-ar")
 
         environment "ANDROID_NDK_HOME", ndkRoot.absolutePath
+        environment "SNAILXR_VERSION_NAME", resolvedVersionName
         environment "CARGO_TARGET_DIR", rustTargetRoot.get().asFile.absolutePath
         environment "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", clang.absolutePath
         environment "CC_aarch64_linux_android", clang.absolutePath

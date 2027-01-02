@@ -2518,3 +2518,15 @@ fn space_drag_inline_speed_slider_and_switch_work_together() {
         Control::Toggle { on: false }
     ));
 }
+
+#[test]
+fn version_row_uses_resolved_app_version_not_crate_placeholder() {
+    let mut menu = Menu::new(session(1));
+    menu.open(Section::Settings, 5);
+    let Control::Fact { value, warn } = menu.view(RowId::Version).control else {
+        panic!("expected Fact control for Version row");
+    };
+    assert!(!warn);
+    assert_eq!(value, crate::APP_VERSION);
+    assert_ne!(value, "0.1.0");
+}

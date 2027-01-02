@@ -204,7 +204,7 @@ pub(crate) fn build(ui: &mut Ui<'_>, model: &mut MenuModel, actions: &mut Screen
         Align::Start,
         ui.tr(TextId::HoldStickToToggle),
     );
-    let version = format!("{} {}", ui.tr(TextId::Version), env!("CARGO_PKG_VERSION"));
+    let version = format!("{} {}", ui.tr(TextId::Version), crate::APP_VERSION);
     ui.label(footer, TextRole::Dim, Align::End, &version);
 
     let sidebar = area.take_left(SIDEBAR);
@@ -2113,7 +2113,7 @@ fn settings_screen(
         Align::Start,
         ui.tr(TextId::Appearance),
     );
-    let version = format!("{} {}", ui.tr(TextId::Version), env!("CARGO_PKG_VERSION"));
+    let version = format!("{} {}", ui.tr(TextId::Version), crate::APP_VERSION);
     ui.label(head, TextRole::Dim, Align::End, &version);
     actions.appearance_changed |= ui
         .appearance_drops(

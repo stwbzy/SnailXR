@@ -1,5 +1,10 @@
 #![doc = include_str!("../README.md")]
 
+/// Headset app version derived automatically from `SNAILXR_VERSION_NAME` or
+/// `android/app/build.gradle` (`defaultVersionName`).
+#[cfg(any(target_os = "android", test))]
+pub(crate) const APP_VERSION: &str = env!("SNAILXR_APP_VERSION");
+
 #[cfg(target_os = "android")]
 use android_activity::AndroidApp;
 

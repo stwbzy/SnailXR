@@ -1352,7 +1352,7 @@ fn settings_texts_fit_in_every_appearance_and_language() {
                 assert!(width <= room, "{text} in {appearance:?}: {width} > {room}");
                 width
             };
-            let version = format!("{} {}", tr(TextId::Version), env!("CARGO_PKG_VERSION"));
+            let version = format!("{} {}", tr(TextId::Version), crate::APP_VERSION);
             let used = fits(eyebrow, tr(TextId::Appearance), page.w);
             fits(dim, &version, page.w - used - 24.0);
             for name in snail_ui::Appearance::CLASSIC.map(|a| a.name()) {
