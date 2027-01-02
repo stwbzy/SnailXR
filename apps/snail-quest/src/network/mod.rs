@@ -826,6 +826,7 @@ impl VideoHandoff {
         })
     }
 
+    #[cfg(test)]
     fn try_publish(&self, frame: CompleteSyntheticFrame) -> VideoPublishOutcome {
         self.try_publish_behind(frame, false)
     }

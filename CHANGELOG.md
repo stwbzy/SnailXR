@@ -21,12 +21,9 @@ Protocol: `v0.34`. Older hosts and headsets keep working, without the changes be
 
 ### Changed
 
-- **Periodic keyframes wait while the emergency brake is on**, when there is no room for them.
-
-### Changed
-
 - **Notifications and media titles** in Greek, Cyrillic, Vietnamese and Central European letters are now shown in the headset instead of being dropped.
 - The summary of missed notifications follows the language of the PC.
+- **Periodic keyframes wait while the emergency brake is on**, when there is no room for them.
 
 ### Fixed
 
