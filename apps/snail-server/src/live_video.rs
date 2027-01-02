@@ -58,6 +58,9 @@ pub struct LinkHealth {
     /// Time in the queue of the network, and the limit of the emergency brake.
     pub queue_ms: u32,
     pub brake_bps: Option<u32>,
+    /// Smoothed loss of video packets, and audio packets sent again for it.
+    pub loss_permille: u16,
+    pub audio_copies: u64,
 }
 
 impl LinkHealth {
@@ -72,12 +75,15 @@ impl LinkHealth {
             |bps| format!("{:.1}M", f64::from(bps) / 1e6),
         );
         format!(
-            "idr=(sent={} asked={} held={}) clock=(unc={clock} slow={}) queue={}ms brake={brake}",
+            "idr=(sent={} asked={} held={}) clock=(unc={clock} slow={}) queue={}ms brake={brake} \
+             lost={:.1}% audio_copies={}",
             self.keyframes_sent,
             self.keyframe_requests,
             self.keyframe_requests_held,
             self.clock_samples_slow,
             self.queue_ms,
+            f32::from(self.loss_permille) / 10.0,
+            self.audio_copies,
         )
     }
 }

@@ -259,3 +259,19 @@ Simulador, 72 fps, 170 kB por fotograma, media de 3 semillas:
 
 Limpia, estrecha, con retraso o con cortes: igual que antes. Con un 5 % de pérdida se envía un 11 % más que en una red
 limpia (115 frente a 103 Mbps); con XOR eran 126, por los keyframes. Las metas se cumplen **en el simulador**; falta el visor.
+
+### Audio · dos envíos con pérdidas (fuera del plan)
+En la prueba del visor con 1-5 % de pérdida el sonido se oía borroso: cada paquete (5 ms) iba una sola vez y el visor
+solo puede tapar el hueco. Ahora, con un 0,3 % o más de pérdida en los últimos 5 s, el servidor manda cada paquete otra
+vez junto al siguiente (`audio_repeat.rs`). El visor ya descarta los repetidos: sin cambio de protocolo, de APK ni de
+retraso. Son unos 1,6 Mbps más; con la red llena no hay copias. `SNAILXR_AUDIO_REPEAT=off` lo quita. `TELEM` añade
+`lost=` y `audio_copies=`.
+
+| Pérdida | Huecos por minuto, antes | Con copias |
+|---|---|---|
+| 1 % | 104 | 1 |
+| 2 % | 223 | 2 |
+| 5 % | 587 | 30 |
+
+Medido con el búfer real del visor y pérdidas sueltas. Una ráfaga que se lleve los dos envíos sigue dejando hueco. El
+micrófono sigue igual: necesita cambiar la APK.

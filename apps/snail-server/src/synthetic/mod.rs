@@ -1656,6 +1656,8 @@ impl M7SyntheticServer {
         let mut next_haptic_sequence = Sequence::new(0);
         #[cfg(target_os = "linux")]
         let mut next_downlink_audio_sequence = Sequence::new(0);
+        let mut audio_repeat =
+            crate::audio_repeat::enabled_from_env().then(crate::audio_repeat::AudioRepeat::default);
         #[cfg(target_os = "linux")]
         let audio_negotiated = self.audio.is_some()
             && snail_protocol::capability_negotiated(version, features, CapabilityFlags::AUDIO_V1);
@@ -2410,6 +2412,10 @@ impl M7SyntheticServer {
                             .as_ref()
                             .map_or(0, |brake| (brake.queue_ns() / 1_000_000) as u32),
                         brake_bps: link_brake.as_ref().and_then(crate::LinkBrake::limit_bps),
+                        loss_permille: fec_policy.loss_permille(),
+                        audio_copies: audio_repeat
+                            .as_ref()
+                            .map_or(0, crate::audio_repeat::AudioRepeat::copies),
                     });
                 }
                 if overlay_ex_session && last_telemetry_at.elapsed() >= Duration::from_secs(1) {
@@ -2722,6 +2728,9 @@ impl M7SyntheticServer {
                                 } else {
                                     fec_policy.observe(fb);
                                 }
+                                if let Some(repeat) = audio_repeat.as_mut() {
+                                    repeat.observe(fec_policy.loss_permille(), Instant::now());
+                                }
                             }
                             if let (Some(tel), Some(live_run)) =
                                 (session.receiver.latest_client_telemetry(), live.as_ref())
@@ -2884,18 +2893,27 @@ impl M7SyntheticServer {
                                     },
                                     &mut bytes,
                                 ) {
-                                    let _ = self.udp.try_send_to(
-                                        RealtimePacket {
-                                            channel: Channel::Telemetry,
-                                            session_id: session.session_id,
-                                            sequence: next_downlink_audio_sequence.get(),
-                                            frame_id: None,
-                                            deadline: None,
-                                            bytes: &bytes[..len],
-                                        },
-                                        peer,
-                                        now,
-                                    );
+                                    let full =
+                                        link_brake.as_ref().is_some_and(crate::LinkBrake::was_full);
+                                    let copy = audio_repeat.as_mut().and_then(|repeat| {
+                                        repeat.after(&bytes[..len], full, Instant::now())
+                                    });
+                                    for datagram in
+                                        std::iter::once(&bytes[..len]).chain(copy.as_deref())
+                                    {
+                                        let _ = self.udp.try_send_to(
+                                            RealtimePacket {
+                                                channel: Channel::Telemetry,
+                                                session_id: session.session_id,
+                                                sequence: next_downlink_audio_sequence.get(),
+                                                frame_id: None,
+                                                deadline: None,
+                                                bytes: datagram,
+                                            },
+                                            peer,
+                                            now,
+                                        );
+                                    }
                                     next_downlink_audio_sequence =
                                         next_downlink_audio_sequence.next();
                                 }

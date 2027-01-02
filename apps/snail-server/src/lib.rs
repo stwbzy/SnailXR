@@ -5,6 +5,7 @@ mod auto_tpose;
 mod body;
 pub mod body_proportions;
 mod body_record;
+mod audio_repeat;
 pub mod body_source;
 mod calibration_ipc;
 mod calibration_observer;
