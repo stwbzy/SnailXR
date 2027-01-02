@@ -155,6 +155,10 @@ Pendiente de RED-0, con el visor: la 0.4.1 con `abr=on` y con `SNAILXR_FAST_NACK
 - **HEVC:** tope del 250 % solo para keyframes (`SNAILXR_ENC_MAX_KEYFRAME_PCT`; 2000 lo quita). `vq_bench`, 100 Mbps:
   de unos 790 a 317 kB y de 10 a 19 ms de codificación, solo en ese fotograma. Calidad: 31,2 dB, como los de
   alrededor (30,7-31,8). En AV1 el driver casi no hace caso. H.264 se queda sin tope: el resultado no era regular.
+- **Corregido tras la primera prueba en el visor (2027-01-01):** el porcentaje solo dejaba 17-24 kB al escritorio a
+  4-7 Mbps y el texto no se leía; quieto, tardaba en mejorar porque casi no se mandan imágenes. Ahora el tope no baja
+  de 300 kB salvo con el freno actuando. Primer fotograma de un escritorio de texto a 4 Mbps (SSIM): 0,68 → 0,98
+  (0.4.1: 0,92).
 - **Descartado:** alargar en el servidor el plazo entre keyframes cuando fallan. No ayuda con la red llena y con 1 % de
   pérdida empeoraba. Sigue en 150 ms: quien sabe si el keyframe aún llega es el visor.
 

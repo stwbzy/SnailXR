@@ -986,6 +986,9 @@ static uint32_t rir_unit(const SnailVaEnc *enc) {
  * instead of 800, as sharp as the frames around it. It costs a second pass (9 ms)
  * that frames under the cap do not pay. AV1 hardly obeys it. */
 #define SNAIL_HEVC_KEYFRAME_PERCENT 250u
+/* No cap goes below this: at 4 Mbps, 250 % is 17 kB and the text of a desktop
+ * cannot be read. Below the nominal bitrate the network is full: no floor. */
+#define SNAIL_KEYFRAME_FLOOR_BITS (300000u * 8u)
 
 static void apply_tuning(SnailVaEnc *enc) {
     const SnailVaTuning *t = &enc->tuning;
@@ -2712,6 +2715,10 @@ static void submit_tuning_misc(SnailVaEnc *enc, int is_idr) {
                                ? enc->max_keyframe_percent
                                : enc->max_frame_percent;
         uint64_t bits = (uint64_t)(enc->rc_bitrate_bps / enc->fps_num) * percent / 100u;
+        if (percent != enc->max_frame_percent && enc->rc_bitrate_bps >= enc->bitrate_bps
+            && bits < SNAIL_KEYFRAME_FLOOR_BITS) {
+            bits = SNAIL_KEYFRAME_FLOOR_BITS;
+        }
         cap.max_frame_size = bits > UINT32_MAX ? UINT32_MAX : (uint32_t)bits;
         submit_misc(enc, VAEncMiscParameterTypeMaxFrameSize, &cap, sizeof(cap));
     }

@@ -742,6 +742,73 @@ fn rc_bitrate_resizes_frames_live_without_a_keyframe() {
     }
 }
 
+/// The cap of the HEVC keyframes is a share of the bitrate. A desktop stream has so little
+/// that its first picture could not be read, and a still desktop sends hardly any more.
+#[test]
+fn a_low_bitrate_still_gives_the_first_picture_room() {
+    let node = Path::new("/dev/dri/renderD128");
+    if !node.exists() || !crate::supports_vaapi_codec(node, crate::VaapiCodec::Hevc) {
+        return;
+    }
+    let Ok(gpu) = GpuDevice::create_external() else {
+        return;
+    };
+    if gpu.is_nvidia() {
+        return;
+    }
+    let (w, h) = (1280_u32, 720_u32);
+    let mut state = 0x2545_f491_u32;
+    let noise: Vec<u8> = (0..w / 2 * h)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let [r, g, b, _] = state.to_le_bytes();
+            [r, g, b, 255]
+        })
+        .collect();
+    let eye = ExportedDmaBufRgba::create_and_upload(&gpu, w / 2, h, &noise).unwrap();
+    let mut session =
+        ZeroCopyVideoSession::open_vaapi(&gpu, node, crate::VaapiCodec::Hevc, w, h, 72, 4_000_000)
+            .unwrap();
+    let (register, fd) = eye.export_dmabuf(1).unwrap();
+    session.register_image(&register, fd).unwrap();
+    let left = SubmitEyeMsg {
+        frame_id: 1,
+        eye: 0,
+        image_id: 1,
+        uv_bounds: [0.0, 0.0, 1.0, 1.0],
+        pose_sequence: 1,
+        submitted_at_pc_ns: 1_000_000,
+        has_acquire_sync_fd: false,
+        render_work_ns: 0,
+        deadline_missed: false,
+        jitter_mode: snail_local_ipc::JitterMode::Off,
+        jitter_data: [0.0; 4],
+        color_space: snail_local_ipc::ColorSpace::Auto,
+    };
+    let right = SubmitEyeMsg { eye: 1, ..left };
+    let params = CompositorRenderParams {
+        has_scene_eyes: true,
+        ..CompositorRenderParams::default()
+    };
+    let (au, _) = session
+        .compose_and_encode_composited_gop(
+            Some(&left),
+            Some(&right),
+            None,
+            None,
+            FrameId::new(1),
+            TimestampNs::new(ClockDomain::Pc, 13_888_888),
+            &params,
+            true,
+            true,
+        )
+        .unwrap();
+    // 250 % of the bitrate would be 17 kB.
+    assert!(au.bytes.len() > 60_000, "{} bytes", au.bytes.len());
+}
+
 #[test]
 fn desktop_scanout_buffers_encode_one_to_one_with_the_cursor_on_top() {
     let render_node = Path::new("/dev/dri/renderD128");
