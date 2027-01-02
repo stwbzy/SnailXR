@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 import zipfile
 
 import vr_status
@@ -624,6 +625,203 @@ def sample_health(log, seconds):
     return after
 
 
+def _stage_apk_pair(base_apk, split_apk, compat_file, env):
+    with tempfile.TemporaryDirectory(prefix="apk-import-", dir=STATE / "cache") as workspace:
+        output = execute(
+            [
+                BUILD / "snailxr-roblox-import",
+                STATE / "data",
+                workspace,
+                CONFIG / "roblox_signing_certificates.json",
+                compat_file,
+                regular(base_apk),
+                regular(split_apk),
+            ],
+            env,
+            capture=True,
+        )
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    payload_id = lines[-1] if lines else ""
+    payload_path(payload_id)
+    return payload_id
+
+
+def _stage_sober_apks(sober_dir, compat_file, env):
+    info = inspect_sober_apks(sober_dir, compat_path=compat_file)
+    payload_id = _stage_apk_pair(info["base_apk"], info["split_apk"], compat_file, env)
+    return info, payload_id
+
+
+def _pinned_download_source(abi="x86_64", sources_path=None):
+    path = Path(sources_path) if sources_path is not None else (CONFIG / "roblox_download_sources.json")
+    catalog = document(path)
+    for entry in catalog.get("sources", []):
+        if entry.get("abi") != abi:
+            continue
+        archives = {a.get("filename"): a for a in entry.get("archives", []) if isinstance(a, dict)}
+        base = archives.get("base.apk")
+        split = archives.get(f"split_config.{abi}.apk")
+        if base and split:
+            return {
+                "version_name": str(entry.get("version_name", "")),
+                "version_code": int(entry.get("version_code", 0)),
+                "elf_build_id": str(entry.get("elf_build_id", "")).lower(),
+                "base": base,
+                "split": split,
+            }
+    raise LauncherError(f"No verified Roblox download source configured for ABI {abi}")
+
+
+def _download_verified_file(url, dest, expected_sha256, expected_size=None):
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise LauncherError("Roblox APK download URL must use HTTPS")
+    expected_sha256 = str(expected_sha256).strip().lower()
+    if len(expected_sha256) != 64 or any(c not in "0123456789abcdef" for c in expected_sha256):
+        raise LauncherError("Invalid expected SHA-256 in Roblox download manifest")
+    dest = Path(dest)
+    curl = shutil.which("curl")
+    try:
+        if curl:
+            result = subprocess.run(
+                [
+                    curl, "-fsSL",
+                    "--proto", "=https",
+                    "--tlsv1.2",
+                    "--retry", "2",
+                    "--connect-timeout", "20",
+                    "--max-time", "360",
+                    "-o", str(dest),
+                    url,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip()
+                raise LauncherError(f"Could not download Roblox APK ({detail or f'curl exit {result.returncode}'})")
+        else:
+            with urllib.request.urlopen(url, timeout=60) as response, dest.open("wb") as out:
+                shutil.copyfileobj(response, out, length=1024 * 1024)
+        if expected_size is not None and dest.stat().st_size != int(expected_size):
+            raise LauncherError(
+                f"Downloaded Roblox APK size mismatch for {dest.name}: "
+                f"expected {expected_size}, got {dest.stat().st_size}"
+            )
+        actual_sha256 = digest(dest)
+        if actual_sha256 != expected_sha256:
+            raise LauncherError(f"Downloaded Roblox APK SHA-256 mismatch for {dest.name}")
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+
+
+def _stage_pinned_apks(compat_file, env, sources_path=None):
+    source = _pinned_download_source("x86_64", sources_path=sources_path)
+    print(
+        f"[roblox-vr-snailxr] Downloading verified Roblox {source['version_name']}...",
+        flush=True,
+    )
+    with tempfile.TemporaryDirectory(prefix="apk-download-", dir=STATE / "cache") as dl_dir:
+        dl_root = Path(dl_dir)
+        base_apk = dl_root / "base.apk"
+        split_apk = dl_root / "split_config.x86_64.apk"
+        _download_verified_file(
+            source["base"]["url"],
+            base_apk,
+            source["base"]["sha256"],
+            source["base"].get("size"),
+        )
+        _download_verified_file(
+            source["split"]["url"],
+            split_apk,
+            source["split"]["sha256"],
+            source["split"].get("size"),
+        )
+        payload_id = _stage_apk_pair(base_apk, split_apk, compat_file, env)
+    return source, payload_id
+
+
+def _run_canary(payload_id, compat_file, env, compat_ro_binds):
+    payload_path(payload_id)
+    profile = STATE / "profiles" / payload_id
+    if not (profile / "host_abi_profile.json").is_file():
+        profile = compat_file
+    execute(
+        [
+            BUILD / "snailxr-roblox-canary",
+            STATE / "data",
+            payload_id,
+            profile,
+            BUILD / "mocktail",
+            STATE,
+        ],
+        env,
+        isolated=True,
+        extra_ro_binds=compat_ro_binds,
+    )
+
+
+def _try_exact_sober_match(sober_dir, compat_file):
+    try:
+        info = inspect_sober_apks(sober_dir, compat_path=compat_file)
+    except (LauncherError, OSError, zipfile.BadZipFile):
+        return None
+    profile = info.get("upstream_profile")
+    if isinstance(profile, dict) and profile.get("status") == "supported" and info.get("elf_build_id"):
+        return info
+    return None
+
+
+def setup_roblox(sober_dir, compat_file, env, compat_ro_binds, sources_path=None):
+    """Prepare a verified Roblox payload (reusing exact-supported Sober APKs when available,
+    otherwise downloading the SHA-256-pinned official Roblox APK) and approve it via canary."""
+    sober_match = _try_exact_sober_match(sober_dir, compat_file)
+    pinned = None
+    if sober_match is not None:
+        desired_build_id = sober_match["elf_build_id"]
+        desired_version_code = sober_match["upstream_profile"].get("version_code")
+    else:
+        pinned = _pinned_download_source("x86_64", sources_path=sources_path)
+        desired_build_id = pinned["elf_build_id"]
+        desired_version_code = pinned["version_code"]
+
+    if desired_build_id:
+        try:
+            current_id, _ = active_payload(env)
+        except LauncherError:
+            current_id = ""
+        if current_id.endswith(f"-{desired_build_id}"):
+            print(f"[roblox-vr-snailxr] Already ready: {current_id}", flush=True)
+            return current_id
+
+    payload_id = None
+    if desired_version_code and desired_build_id:
+        candidate_id = f"{desired_version_code}-{desired_build_id}"
+        candidate_dir = STATE / "data/payloads" / candidate_id
+        if (candidate_dir / "libroblox.so").is_file() and (candidate_dir / "roblox_payload.json").is_file():
+            payload_id = candidate_id
+            print(f"[roblox-vr-snailxr] Reusing staged payload: {payload_id}", flush=True)
+
+    if payload_id is None:
+        if sober_match is not None:
+            payload_id = _stage_apk_pair(
+                sober_match["base_apk"], sober_match["split_apk"], compat_file, env
+            )
+        else:
+            _, payload_id = _stage_pinned_apks(compat_file, env, sources_path=sources_path)
+        print(f"[roblox-vr-snailxr] Staged: {payload_id}", flush=True)
+
+    _run_canary(payload_id, compat_file, env, compat_ro_binds)
+    print(f"[roblox-vr-snailxr] Ready: {payload_id}", flush=True)
+    return payload_id
+
+
+def setup_sober(sober_dir, compat_file, env, compat_ro_binds):
+    """Compatible alias for setup_roblox."""
+    return setup_roblox(sober_dir, compat_file, env, compat_ro_binds)
+
+
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     sub = result.add_subparsers(dest="command", required=True)
@@ -636,6 +834,12 @@ def parser():
     sober_imp = sub.add_parser("import-sober", help="Stage Roblox APKs directly from Sober's Flatpak data (read-only)")
     sober_imp.add_argument("--sober-dir", type=Path, default=SOBER_APK_DIR)
     sober_imp.add_argument("--compat-file", type=Path, default=None)
+    sober_setup = sub.add_parser("setup-sober", help="Prepare verified Roblox APKs and approve them in one step")
+    sober_setup.add_argument("--sober-dir", type=Path, default=SOBER_APK_DIR)
+    sober_setup.add_argument("--compat-file", type=Path, default=None)
+    roblox_setup = sub.add_parser("setup-roblox", help="Prepare verified Roblox APKs (Sober fast-path or verified download) and approve them")
+    roblox_setup.add_argument("--sober-dir", type=Path, default=SOBER_APK_DIR)
+    roblox_setup.add_argument("--compat-file", type=Path, default=None)
     health = sub.add_parser("vr-status", help="Print only allowlisted VR counters, never raw log lines")
     health.add_argument("--log", type=Path, required=True)
     health.add_argument("--sample-seconds", type=float, default=0)
@@ -711,13 +915,11 @@ def main(argv=None):
         elif options.command == "sober-status":
             print(json.dumps(inspect_sober_apks(options.sober_dir, compat_path=compat_override), indent=2))
         elif options.command == "import-sober":
-            info = inspect_sober_apks(options.sober_dir, compat_path=compat_override)
-            with tempfile.TemporaryDirectory(prefix="apk-import-", dir=STATE / "cache") as workspace:
-                print(execute([BUILD / "snailxr-roblox-import", STATE / "data", workspace,
-                               CONFIG / "roblox_signing_certificates.json",
-                               compat_file,
-                               regular(info["base_apk"]), regular(info["split_apk"])], env, capture=True))
+            info, payload_id = _stage_sober_apks(options.sober_dir, compat_file, env)
+            print(payload_id)
             print(f"Sober signed payload staged (build_id={info['elf_build_id']}); activation unchanged.")
+        elif options.command in ("setup-sober", "setup-roblox"):
+            setup_roblox(options.sober_dir, compat_file, env, compat_ro_binds)
         elif options.command == "status":
             print(execute([BUILD / "mocktail_updater", "status"], env, capture=True))
         elif options.command == "vr-status":
@@ -732,13 +934,7 @@ def main(argv=None):
         elif options.command == "derive":
             derive(options.payload_id, options.reference, env, compat_file=compat_override)
         elif options.command == "canary":
-            payload_path(options.payload_id)
-            profile = STATE / "profiles" / options.payload_id
-            if not (profile / "host_abi_profile.json").is_file():
-                profile = compat_file
-            execute([BUILD / "snailxr-roblox-canary", STATE / "data", options.payload_id,
-                     profile, BUILD / "mocktail", STATE],
-                    env, isolated=True, extra_ro_binds=compat_ro_binds)
+            _run_canary(options.payload_id, compat_file, env, compat_ro_binds)
         elif options.command == "probe":
             runtime_kind, runtime_path = resolve_runtime_spec(options.runtime)
             env["XR_RUNTIME_JSON"] = str(regular(runtime_path))

@@ -25,19 +25,34 @@ x86-64 Roblox APKs strictly read-only and running the guest inside a Bubblewrap 
   `~/.local/state/snailxr/roblox-vr/profiles/` or pass `--compat-file` /
   `SNAILXR_ROBLOX_COMPAT_FILE` to adopt new Roblox builds without rebuilding SnailXR.
 
-## Install (companion tarball)
+## Install (one-click in SnailXR Server — recommended)
 
-Download `snailxr-roblox-vr-<VERSION>-linux-x86_64.tar.gz` from the SnailXR release,
+No Sober installation or terminal commands are required:
+
+1. Open **SnailXR Server → This PC** and click **Install Roblox VR**.
+2. SnailXR downloads the matching companion release, verifies its SHA-256 checksum,
+   installs into `~/.local/share/snailxr/roblox-vr/`, prepares the SHA-256-pinned
+   official Roblox build (or reuses Sober's local APKs read-only if they already match
+   a verified build), and approves it inside a Bubblewrap sandbox automatically.
+
+### Manual / CLI install
+
+You can also run the same automated setup from a terminal:
+
+```sh
+snailxr-hub-cli roblox setup
+```
+
+Or download `snailxr-roblox-vr-<VERSION>-linux-x86_64.tar.gz` from the SnailXR release,
 extract it, and run:
 
 ```sh
 ./install.sh
+~/.local/share/snailxr/roblox-vr/tools/roblox-vr.sh setup-roblox
 ```
 
-This installs into `~/.local/share/snailxr/roblox-vr/` (no root required). Once
-installed and a Roblox payload is staged/verified, **Roblox VR** appears in SnailXR
-Server (`snailxr-hub-cli roblox status|launch`) and inside the Quest **Isla** game
-launcher.
+Once ready, **Roblox VR** appears in **SnailXR Server** and inside the Quest **Isla**
+game launcher.
 
 ## Build from source
 

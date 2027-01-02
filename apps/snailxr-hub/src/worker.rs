@@ -6,7 +6,9 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use snail_hub_core::autostart::{self, Env};
@@ -68,8 +70,12 @@ pub enum Command {
     AutostartFix,
     /// Install the OBS source (`true`) or remove it (`false`).
     ObsPlugin(bool),
+    /// Download/update the Roblox VR companion if needed and prepare Roblox in one click.
+    SetupRobloxVr,
     /// Launch Roblox VR over SnailXR's native OpenXR runtime.
     LaunchRobloxVr,
+    /// Remove the user-installed Roblox VR companion package.
+    UninstallRobloxVr,
     /// Prepare the USB cable (forward ports via `adb reverse`) and open SnailXR on the headset.
     ConnectUsb,
     /// Prepare the administrator steps that would fix what the checks found.
@@ -107,6 +113,8 @@ pub enum Update {
     ObsPlugin(Box<obs_plugin::Status>),
     /// How the optional Roblox VR companion bridge stands.
     RobloxVr(Box<roblox_vr::Status>),
+    /// Live progress stage while the one-click Roblox VR setup is running.
+    RobloxVrStage(Option<roblox_vr::SetupStage>),
     /// The daemon cannot be reached.
     Lost(String),
     /// Something the user did worked (`true`) or failed, in words.
@@ -118,7 +126,7 @@ pub enum Update {
 }
 
 /// Where the window learns that there is something to read.
-pub trait Wake: Send + 'static {
+pub trait Wake: Send + Sync + 'static {
     /// Ask the UI thread to drain the updates.
     fn wake(&self);
 }
@@ -132,7 +140,9 @@ struct Worker<W: Wake> {
     /// Nothing is installed yet, so there is no daemon to talk to.
     waiting: bool,
     updates: Sender<Update>,
-    waker: W,
+    waker: Arc<W>,
+    /// Guards against starting two one-click Roblox VR setups at the same time.
+    roblox_setup_running: Arc<AtomicBool>,
     /// What the daemon said last about the server, and about the headset.
     state: String,
     headset: bool,
@@ -425,6 +435,56 @@ impl<W: Wake> Worker<W> {
         self.send(Update::RobloxVr(Box::new(status)));
     }
 
+    fn setup_roblox_vr(&mut self) {
+        if self.roblox_setup_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let places = roblox_vr::Places::from_process(&self.paths, &self.exe);
+        let updates = self.updates.clone();
+        let waker = Arc::clone(&self.waker);
+        let running = Arc::clone(&self.roblox_setup_running);
+        let _ = std::thread::Builder::new()
+            .name("roblox-vr-setup".into())
+            .spawn(move || {
+                let emit = |update: Update| {
+                    if updates.send(update).is_ok() {
+                        waker.wake();
+                    }
+                };
+                let outcome = roblox_vr::setup(&places, |stage| {
+                    emit(Update::RobloxVrStage(Some(stage)));
+                });
+                emit(Update::RobloxVrStage(None));
+                match outcome {
+                    Ok(status) => {
+                        emit(Update::RobloxVr(Box::new(status)));
+                        emit(Update::Notice(true, ROBLOX_READY.to_owned()));
+                    }
+                    Err(error) => {
+                        let status = roblox_vr::status(&places);
+                        emit(Update::RobloxVr(Box::new(status)));
+                        emit(Update::Notice(false, error));
+                    }
+                }
+                running.store(false, Ordering::Release);
+            });
+    }
+
+    fn uninstall_roblox_vr(&mut self) {
+        let places = roblox_vr::Places::from_process(&self.paths, &self.exe);
+        match roblox_vr::uninstall(&places) {
+            Ok(status) => {
+                self.send(Update::RobloxVr(Box::new(status)));
+                self.send(Update::Notice(true, ROBLOX_REMOVED.to_owned()));
+            }
+            Err(error) => {
+                let status = roblox_vr::status(&places);
+                self.send(Update::RobloxVr(Box::new(status)));
+                self.send(Update::Notice(false, error));
+            }
+        }
+    }
+
     fn autostart_fix(&mut self) {
         let env = Env::from_process();
         let result = autostart::resolve_conflicts(&RealSystem, &self.paths, &env);
@@ -507,7 +567,9 @@ impl<W: Wake> Worker<W> {
             Command::Autostart(on) => self.autostart(Some(on)),
             Command::AutostartFix => self.autostart_fix(),
             Command::ObsPlugin(on) => self.obs_plugin(Some(on)),
+            Command::SetupRobloxVr => self.setup_roblox_vr(),
             Command::LaunchRobloxVr => self.roblox_vr(true),
+            Command::UninstallRobloxVr => self.uninstall_roblox_vr(),
             Command::ConnectUsb => self.connect_usb(),
             Command::PrepareScript => self.prepare_script(),
             Command::QuitDaemon => {
@@ -538,6 +600,10 @@ pub const OBS_INSTALLED: &str =
 pub const OBS_REMOVED: &str = "OBS plugin removed";
 /// Said after [`Command::LaunchRobloxVr`].
 pub const ROBLOX_LAUNCHED: &str = "Launching Roblox VR";
+/// Said after [`Command::SetupRobloxVr`] succeeds.
+pub const ROBLOX_READY: &str = "Roblox VR is ready to play";
+/// Said after [`Command::UninstallRobloxVr`].
+pub const ROBLOX_REMOVED: &str = "Roblox VR removed";
 /// Said after [`Command::Register`].
 pub const REGISTERED: &str = "Steam games use SnailXR";
 /// Said after [`Command::ConnectUsb`] when SnailXR was opened on the headset.
@@ -568,7 +634,8 @@ pub fn spawn<W: Wake>(
             exe,
             waiting: false,
             updates,
-            waker,
+            waker: Arc::new(waker),
+            roblox_setup_running: Arc::new(AtomicBool::new(false)),
             state: String::new(),
             headset: false,
             log_cursor: 0,
@@ -621,6 +688,9 @@ pub fn spawn<W: Wake>(
             if last_report.elapsed() >= REPORT_EVERY {
                 last_report = Instant::now();
                 worker.recheck();
+                if !worker.roblox_setup_running.load(Ordering::Acquire) {
+                    worker.roblox_vr(false);
+                }
             }
         }
     })

@@ -226,6 +226,7 @@ jobs:
           tar -tzf "snailxr-roblox-vr-$VERSION-linux-x86_64.tar.gz" > "$RUNNER_TEMP/roblox-contents.txt"
           for entry in bin/mocktail bin/mocktail_updater bin/mocktail-vr-probe \
               bin/snailxr-roblox-canary bin/snailxr-roblox-import \
+              lib/libSDL3.so.0 lib/libSDL3_ttf.so.0 \
               config/roblox_compatibility.json launcher/launcher.py \
               tools/roblox-vr.sh install.sh THIRD_PARTY.md; do
             grep -qE "^(\./)?snailxr-roblox-vr-$VERSION/$entry\$" "$RUNNER_TEMP/roblox-contents.txt" \

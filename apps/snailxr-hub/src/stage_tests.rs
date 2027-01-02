@@ -763,15 +763,53 @@ fn obs_plugin_card_shows_mirror_toggle_and_missing_bridge_notice() {
 }
 
 #[test]
-fn roblox_vr_card_offers_launch_when_ready_and_stays_hidden_otherwise() {
+fn roblox_vr_card_guides_install_update_launch_and_remove() {
+    use snail_hub_core::roblox_vr::SetupStage;
+
     for language in [Language::Spanish, Language::English] {
+        // 1. Not installed (even without Sober!) -> single 1-click Install button.
+        let mut fresh = samples::roblox(false);
+        fresh.sober_installed = false;
+        fresh.sober_apks_found = false;
         let mut desk = Desk::new(Page::Pc, samples::waiting());
         desk.model.language = language;
+        desk.model.roblox = Some(fresh);
+        desk.look();
+        desk.reach("roblox-setup");
+        let scene = desk.look();
+        check_texts(&mut desk.stage, &scene, "roblox-card-install");
+        assert_eq!(desk.click("roblox-setup"), [Action::SetupRobloxVr]);
+
+        // 2. While setup is running -> disabled progress button.
+        desk.model.roblox_busy = true;
+        desk.model.roblox_stage = Some(SetupStage::PreparingRoblox);
+        desk.look();
+        desk.reach("roblox-setup");
+        let scene = desk.look();
+        check_texts(&mut desk.stage, &scene, "roblox-card-installing");
+        assert!(desk.click("roblox-setup").is_empty());
+        desk.model.roblox_busy = false;
+        desk.model.roblox_stage = None;
+
+        // 3. Ready -> Launch + Remove buttons.
         desk.model.roblox = Some(samples::roblox(true));
         desk.look();
         desk.reach("roblox-launch");
         let scene = desk.look();
         check_texts(&mut desk.stage, &scene, "roblox-card-ready");
+        assert_eq!(desk.click("roblox-launch"), [Action::LaunchRobloxVr]);
+        desk.reach("roblox-remove");
+        assert_eq!(desk.click("roblox-remove"), [Action::UninstallRobloxVr]);
+
+        // 4. Ready with bridge update waiting -> Update + Launch side by side.
+        let mut outdated = samples::roblox(true);
+        outdated.bridge_stale = true;
+        desk.model.roblox = Some(outdated);
+        desk.look();
+        desk.reach("roblox-setup");
+        let scene = desk.look();
+        check_texts(&mut desk.stage, &scene, "roblox-card-update");
+        assert_eq!(desk.click("roblox-setup"), [Action::SetupRobloxVr]);
         assert_eq!(desk.click("roblox-launch"), [Action::LaunchRobloxVr]);
     }
 }
@@ -914,9 +952,11 @@ fn capture_method_indicators_render_cleanly_for_kms_and_portal_in_both_languages
             "Home ({language:?}, {method:?}) missing indicator: {home_words}"
         );
 
-        // Verify on This PC page inside facts card.
+        // Verify on This PC page after expanding the checks & PC info bar.
         let mut pc = Desk::new(Page::Pc, status);
         pc.model.language = language;
+        pc.click("pc-checks-more");
+        assert!(pc.model.show_pc_checks);
         let pc_scene = pc.look();
         check_texts(&mut pc.stage, &pc_scene, "capture-pc");
         let pc_words = pc_scene.words().join(" ");
@@ -924,6 +964,56 @@ fn capture_method_indicators_render_cleanly_for_kms_and_portal_in_both_languages
             pc_words.contains(expected_label) && pc_words.contains(expected_val),
             "Pc ({language:?}, {method:?}) missing indicator: {pc_words}"
         );
+    }
+}
+
+#[test]
+fn pc_checks_and_info_collapse_behind_show_more_bar() {
+    for language in [Language::Spanish, Language::English] {
+        let mut desk = Desk::new(Page::Pc, samples::playing(70.0, 2.0));
+        desk.model.language = language;
+        desk.model.roblox = Some(samples::roblox(true));
+        // Make every check healthy so there is no warning/admin card above it.
+        if let Some(report) = desk.model.report.as_mut() {
+            for check in &mut report.checks {
+                check.status = Status::Ok;
+            }
+        }
+        assert!(!desk.model.show_pc_checks);
+        let collapsed = desk.look();
+        check_texts(&mut desk.stage, &collapsed, "pc-checks-collapsed");
+        let collapsed_words = collapsed.words().join(" ");
+        let show_more = match language {
+            Language::Spanish => "Ver más",
+            Language::English => "Show more",
+        };
+        assert!(collapsed_words.contains(show_more), "{collapsed_words}");
+        // Roblox VR should now sit right in the first viewport instead of ~600px lower.
+        let collapsed_roblox_y = desk.place("roblox-launch").y;
+        assert!(
+            collapsed_roblox_y < 800.0,
+            "Roblox VR should sit near the top when checks are collapsed: y={collapsed_roblox_y}"
+        );
+
+        desk.click("pc-checks-more");
+        assert!(desk.model.show_pc_checks);
+        let expanded = desk.look();
+        check_texts(&mut desk.stage, &expanded, "pc-checks-expanded");
+        let expanded_words = expanded.words().join(" ");
+        let show_less = match language {
+            Language::Spanish => "Ver menos",
+            Language::English => "Show less",
+        };
+        assert!(expanded_words.contains(show_less), "{expanded_words}");
+        assert!(expanded_words.contains("DP-1"), "{expanded_words}");
+        let expanded_roblox_y = desk.place("roblox-launch").y;
+        assert!(
+            expanded_roblox_y > collapsed_roblox_y + 300.0,
+            "expanding checks and info should reveal significant hidden content: collapsed={collapsed_roblox_y}, expanded={expanded_roblox_y}"
+        );
+
+        desk.click("pc-checks-more");
+        assert!(!desk.model.show_pc_checks);
     }
 }
 

@@ -45,8 +45,12 @@ pub enum Action {
     AutostartFix,
     /// Install the OBS source (`true`) or remove it (`false`).
     ObsPlugin(bool),
+    /// Download/update the Roblox VR companion and prepare the verified Roblox payload in one click.
+    SetupRobloxVr,
     /// Launch Roblox VR over SnailXR's native OpenXR runtime.
     LaunchRobloxVr,
+    /// Remove the user-installed Roblox VR companion package.
+    UninstallRobloxVr,
     /// Prepare the USB cable and open SnailXR on the headset.
     ConnectUsb,
     /// Put the line for the window manager's configuration on the clipboard.
@@ -1504,7 +1508,7 @@ fn obs_plugin(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<
 }
 
 /// Name, address and monitor: what one needs to find this PC from the headset.
-fn facts(kit: &mut Kit<'_>, model: &Model, at: Rect) -> f32 {
+fn fact_rows(model: &Model) -> Vec<(&'static str, String)> {
     let l = model.language;
     let status = model.daemon();
     let ready = status.and_then(|s| s.ready.as_ref());
@@ -1532,7 +1536,7 @@ fn facts(kit: &mut Kit<'_>, model: &Model, at: Rect) -> f32 {
     let capture_row = capture_method
         .filter(|&m| m != CaptureMethod::None)
         .map(|m| says::capture_method_value(l, m).to_owned());
-    let rows: Vec<(&str, String)> = [
+    [
         (t(l, "Name", "Nombre"), name),
         (t(l, "Address", "Dirección"), address),
         (t(l, "Monitor in VR", "Monitor en VR"), monitor),
@@ -1540,24 +1544,21 @@ fn facts(kit: &mut Kit<'_>, model: &Model, at: Rect) -> f32 {
     ]
     .into_iter()
     .filter_map(|(name, value)| Some((name, value?)))
-    .collect();
-    if rows.is_empty() {
-        return at.y;
-    }
-    kit.group(at, |kit, inside| {
-        let mut y = inside.y;
-        for (i, (name, value)) in rows.iter().enumerate() {
-            if i > 0 {
-                kit.hair(inside.x, y, inside.w);
-            }
-            let row = Rect::new(inside.x, y, inside.w, 44.0);
-            let used = kit.line(row, 0.0, name, BODY, kit.inks.ink);
-            let rest = Rect::new(row.x + used + 14.0, y, row.w - used - 14.0, row.h);
-            kit.line(rest, 1.0, value, BODY.tabular(), kit.inks.dim);
-            y = row.bottom();
+    .collect()
+}
+
+fn draw_fact_rows(kit: &mut Kit<'_>, rows: &[(&str, String)], inside: Rect, mut y: f32) -> f32 {
+    for (i, (name, value)) in rows.iter().enumerate() {
+        if i > 0 {
+            kit.hair(inside.x, y, inside.w);
         }
-        y
-    }) + GAP
+        let row = Rect::new(inside.x, y, inside.w, 40.0);
+        let used = kit.line(row, 0.0, name, BODY, kit.inks.ink);
+        let rest = Rect::new(row.x + used + 14.0, y, row.w - used - 14.0, row.h);
+        kit.line(rest, 1.0, value, BODY.tabular(), kit.inks.dim);
+        y = row.bottom();
+    }
+    y
 }
 
 fn pc(
@@ -1647,10 +1648,9 @@ fn pc(
         model.reading_script |= clicked;
         y = bottom + GAP;
     }
-    y = checks(kit, model, at.from(y)) + GAP;
-    y = facts(kit, model, at.from(y));
-    y = obs_plugin(kit, model, at.from(y), actions);
+    y = checks_and_facts(kit, model, at.from(y)) + GAP;
     y = roblox_vr(kit, model, at.from(y), actions);
+    y = obs_plugin(kit, model, at.from(y), actions);
 
     let mut row = Rect::new(at.x, y, at.w, BUTTON);
     let half = row.take_left((row.w - 8.0) * 0.5);
@@ -1679,60 +1679,170 @@ fn pc(
     quit.bottom()
 }
 
-/// Optional Roblox VR companion bridge: hidden unless installed or Sober APKs are present.
+/// Optional Roblox VR companion bridge: one-click setup and launch right from SnailXR Server.
 fn roblox_vr(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
+    use snail_hub_core::roblox_vr::SetupStage;
+
     let l = model.language;
     let Some(status) = model.roblox.as_ref() else {
         return at.y;
     };
-    if !status.installed() && !status.sober_apks_found {
-        return at.y;
-    }
     let name = "Roblox VR";
+    let busy = model.roblox_busy;
+
+    if let Some(stage) = model.roblox_stage {
+        let text = match stage {
+            SetupStage::Downloading => t(
+                l,
+                "Downloading the Roblox VR bridge.",
+                "Descargando el puente de Roblox VR.",
+            ),
+            SetupStage::InstallingBridge => t(
+                l,
+                "Verifying and installing files.",
+                "Verificando e instalando archivos.",
+            ),
+            SetupStage::PreparingRoblox => t(
+                l,
+                "Downloading and verifying Roblox VR (takes about a minute; Roblox will briefly open and close twice while verifying).",
+                "Descargando y verificando Roblox VR (tarda un minuto; Roblox se abrirá y cerrará dos veces mientras se verifica).",
+            ),
+        };
+        let label = t(l, "Preparing…", "Preparando…");
+        let bottom = kit.group(at, |kit, inside| {
+            let y = told(kit, inside, name, text);
+            let button = Rect::new(inside.x, y, inside.w, BUTTON);
+            let _ = kit.button("roblox-setup", button, label, Button::Go, false);
+            button.bottom() + 14.0
+        });
+        return bottom + GAP;
+    }
+
     if status.ready() {
         let ver = status
             .active_payload
             .as_ref()
             .map(|p| p.version_name.as_str())
             .filter(|v| !v.is_empty());
-        let text = match (l, ver) {
-            (Language::Spanish, Some(v)) => format!(
-                "Roblox {v} listo sobre OpenXR nativo de SnailXR, con micrófono del visor y teclado flotante VR."
-            ),
-            (Language::Spanish, None) => {
-                "Listo sobre OpenXR nativo de SnailXR, con micrófono del visor y teclado flotante VR."
-                    .to_owned()
-            }
-            (Language::English, Some(v)) => format!(
-                "Roblox {v} is ready on SnailXR's native OpenXR runtime, with headset mic and floating VR keyboard."
-            ),
-            (Language::English, None) => {
-                "Ready on SnailXR's native OpenXR runtime, with headset mic and floating VR keyboard."
-                    .to_owned()
-            }
-        };
-        let label = if model.roblox_busy {
-            t(l, "Launching…", "Abriendo…")
+        let needs_update = status.needs_update();
+        let text = if needs_update {
+            t(
+                l,
+                "An update is available for Roblox or the SnailXR bridge. Click Update to stay current.",
+                "Hay una actualización disponible para Roblox o el puente de SnailXR. Pulsa Actualizar para dejarlo al día.",
+            )
+            .to_owned()
         } else {
-            t(l, "Launch Roblox VR", "Abrir Roblox VR")
+            match (l, ver) {
+                (Language::Spanish, Some(v)) => format!(
+                    "Roblox {v} listo en VR, con micrófono del visor y teclado flotante. También aparece en el lanzador de tus gafas."
+                ),
+                (Language::Spanish, None) => {
+                    "Listo en VR, con micrófono del visor y teclado flotante. También aparece en el lanzador de tus gafas."
+                        .to_owned()
+                }
+                (Language::English, Some(v)) => format!(
+                    "Roblox {v} is ready in VR, with headset mic and floating keyboard. It also appears in the headset launcher."
+                ),
+                (Language::English, None) => {
+                    "Ready in VR, with headset mic and floating keyboard. It also appears in the headset launcher."
+                        .to_owned()
+                }
+            }
         };
-        let (clicked, y) = offer(kit, at, "roblox-launch", &text, label, !model.roblox_busy);
-        if clicked {
-            actions.push(Action::LaunchRobloxVr);
-        }
-        return y + GAP;
+        let bottom = kit.group(at, |kit, inside| {
+            let header_bottom = if status.removable {
+                let rm = t(l, "Remove", "Quitar");
+                let w = kit.button_width(rm);
+                let button = Rect::new(inside.right() - w, inside.y + 12.0, w, BUTTON);
+                if kit.button("roblox-remove", button, rm, Button::Quiet, !busy) {
+                    actions.push(Action::UninstallRobloxVr);
+                }
+                let line = Rect::new(inside.x, button.y, inside.w - w - 12.0, BUTTON);
+                kit.line(line, 0.0, name, BODY, kit.inks.ink);
+                button.bottom() + 4.0
+            } else {
+                let line = Rect::new(inside.x, inside.y + 12.0, inside.w, 22.0);
+                kit.line(line, 0.0, name, BODY, kit.inks.ink);
+                line.bottom() + 4.0
+            };
+            let under = inside.from(header_bottom);
+            let y = under.y + kit.words(under, 0.0, &text, SMALL, kit.inks.dim) + 12.0;
+            let launch_label = if busy {
+                t(l, "Launching…", "Abriendo…")
+            } else {
+                t(l, "Launch Roblox VR", "Abrir Roblox VR")
+            };
+            if needs_update {
+                let mut row = Rect::new(inside.x, y, inside.w, BUTTON);
+                let left = row.take_left((row.w - 8.0) * 0.5);
+                row.take_left(8.0);
+                let up_label = t(l, "Update", "Actualizar");
+                if kit.button("roblox-setup", left, up_label, Button::Go, !busy) {
+                    actions.push(Action::SetupRobloxVr);
+                }
+                if kit.button("roblox-launch", row, launch_label, Button::Quiet, !busy) {
+                    actions.push(Action::LaunchRobloxVr);
+                }
+                row.bottom() + 14.0
+            } else {
+                let button = Rect::new(inside.x, y, inside.w, BUTTON);
+                if kit.button("roblox-launch", button, launch_label, Button::Go, !busy) {
+                    actions.push(Action::LaunchRobloxVr);
+                }
+                button.bottom() + 14.0
+            }
+        });
+        return bottom + GAP;
     }
-    let text = if !status.installed() {
-        t(
-            l,
-            "Sober Roblox APKs detected. Install the optional snailxr-roblox-vr companion package to play Roblox in VR.",
-            "Se detectaron los APKs de Roblox en Sober. Instala el paquete opcional snailxr-roblox-vr para jugar Roblox en VR.",
-        )
-    } else if !status.bwrap_found {
+
+    if status.can_setup() {
+        let (text, label) = if status.installed() {
+            (
+                t(
+                    l,
+                    "Click below to finish preparing Roblox VR automatically (downloads the verified Roblox build if needed).",
+                    "Pulsa abajo para terminar de preparar Roblox VR automáticamente (descarga la versión verificada de Roblox si hace falta).",
+                ),
+                t(l, "Set up Roblox VR", "Preparar Roblox VR"),
+            )
+        } else {
+            (
+                t(
+                    l,
+                    "Play Roblox in VR with headset mic and floating keyboard. Click below to download and set up Roblox VR automatically.",
+                    "Juega Roblox en VR con micrófono del visor y teclado flotante. Pulsa abajo para descargar y preparar Roblox VR automáticamente.",
+                ),
+                t(l, "Install Roblox VR", "Instalar Roblox VR"),
+            )
+        };
+        let label = if busy {
+            t(l, "Preparing…", "Preparando…")
+        } else {
+            label
+        };
+        let bottom = kit.group(at, |kit, inside| {
+            let y = told(kit, inside, name, text);
+            let button = Rect::new(inside.x, y, inside.w, BUTTON);
+            if kit.button("roblox-setup", button, label, Button::Go, !busy) {
+                actions.push(Action::SetupRobloxVr);
+            }
+            button.bottom() + 14.0
+        });
+        return bottom + GAP;
+    }
+
+    let text = if !status.bwrap_found {
         t(
             l,
             "Install bubblewrap (bwrap) to enable the isolated Roblox VR sandbox.",
-            "Instala bubblewrap (bwrap) para habilitar el entorno aislado de Roblox VR.",
+            "Instala bubblewrap (bwrap) para aislar Roblox VR de forma segura.",
+        )
+    } else if !status.python3_found {
+        t(
+            l,
+            "Install python3 to set up and launch Roblox VR.",
+            "Instala python3 para preparar y abrir Roblox VR.",
         )
     } else if !status.openxr_ready {
         t(
@@ -1743,54 +1853,182 @@ fn roblox_vr(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<A
     } else {
         t(
             l,
-            "Bridge installed, but no verified Roblox payload is active yet. Run `snailxr-hub-cli roblox import-sober` and approve it with `canary`.",
-            "Puente instalado, pero aún no hay un payload de Roblox verificado. Ejecuta `snailxr-hub-cli roblox import-sober` y apruébalo con `canary`.",
+            "Install curl and tar to download Roblox VR automatically.",
+            "Instala curl y tar para descargar Roblox VR automáticamente.",
         )
     };
     kit.group(at, |kit, inside| told(kit, inside, name, text)) + GAP
 }
 
-fn checks(kit: &mut Kit<'_>, model: &Model, at: Rect) -> f32 {
+fn draw_check_rows(
+    kit: &mut Kit<'_>,
+    l: Language,
+    rows: &[&snail_hub_core::preflight::Check],
+    inside: Rect,
+    mut y: f32,
+    badge_alpha: f32,
+) -> f32 {
+    for (i, check) in rows.iter().enumerate() {
+        if i > 0 {
+            kit.hair(inside.x + 36.0, y, inside.w - 36.0);
+        }
+        let (icon, back) = match check.status {
+            Status::Ok | Status::Note => (Icon::Check, kit.inks.good),
+            Status::Warn => (Icon::Alert, kit.inks.orange),
+            Status::Fail => (Icon::Alert, kit.inks.bad),
+        };
+        let (name, text) = says::check(l, check);
+        let column = Rect::new(inside.x + 36.0, y, inside.w - 36.0, 0.0);
+        let bottom = told(kit, column, &name, &text);
+        let mark = Rect::new(
+            inside.x,
+            (y + (bottom - y) * 0.5 - 12.0).round(),
+            24.0,
+            24.0,
+        );
+        kit.plate(mark, 12.0, Finish::Fill(back), badge_alpha);
+        kit.icon(icon, 16.0, mark.center(), Color::WHITE);
+        y = bottom;
+    }
+    y
+}
+
+fn checks_and_facts(kit: &mut Kit<'_>, model: &mut Model, at: Rect) -> f32 {
     let l = model.language;
+    let facts = fact_rows(model);
     let Some(report) = &model.report else {
-        return only(kit, at, t(l, "Checking…", "Comprobando…"));
+        return kit.soft_group(at, 0.58, |kit, inside| {
+            let line = Rect::new(inside.x, inside.y + 12.0, inside.w, 22.0);
+            kit.line(
+                line,
+                0.0,
+                t(l, "Checking…", "Comprobando…"),
+                BODY,
+                kit.inks.dim,
+            );
+            line.bottom() + 12.0
+        });
     };
-    let mut checks: Vec<_> = report
+
+    let mut issues: Vec<_> = report
         .checks
         .iter()
-        .filter(|c| says::worth_showing(model, c))
+        .filter(|c| {
+            says::worth_showing(model, c) && matches!(c.status, Status::Fail | Status::Warn)
+        })
         .collect();
-    checks.sort_by_key(|c| match c.status {
+    issues.sort_by_key(|c| match c.status {
         Status::Fail => 0,
-        Status::Warn => 1,
-        Status::Note | Status::Ok => 2,
+        _ => 1,
     });
-    kit.group(at, |kit, inside| {
-        let mut y = inside.y;
-        for (i, check) in checks.into_iter().enumerate() {
-            if i > 0 {
-                kit.hair(inside.x + 36.0, y, inside.w - 36.0);
-            }
-            let (icon, back) = match check.status {
-                Status::Ok | Status::Note => (Icon::Check, kit.inks.good),
-                Status::Warn => (Icon::Alert, kit.inks.orange),
-                Status::Fail => (Icon::Alert, kit.inks.bad),
-            };
-            let (name, text) = says::check(l, check);
-            let column = Rect::new(inside.x + 36.0, y, inside.w - 36.0, 0.0);
-            let bottom = told(kit, column, &name, &text);
-            let mark = Rect::new(
-                inside.x,
-                (y + (bottom - y) * 0.5 - 12.0).round(),
-                24.0,
-                24.0,
-            );
-            kit.plate(mark, 12.0, Finish::Fill(back), 1.0);
-            kit.icon(icon, 16.0, mark.center(), Color::WHITE);
-            y = bottom;
+    let ok_checks: Vec<_> = report
+        .checks
+        .iter()
+        .filter(|c| says::worth_showing(model, c) && matches!(c.status, Status::Ok | Status::Note))
+        .collect();
+
+    let mut y = at.y;
+    if !issues.is_empty() {
+        y = kit.group(at.from(y), |kit, inside| {
+            draw_check_rows(kit, l, &issues, inside, inside.y, 1.0)
+        }) + GAP;
+    }
+
+    if ok_checks.is_empty() && facts.is_empty() {
+        return (y - GAP).max(at.y);
+    }
+
+    let quick_ip = model
+        .daemon()
+        .and_then(|s| s.ready.as_ref())
+        .and_then(|r| r.ip.as_deref())
+        .or_else(|| report.lan.as_ref().and_then(|lan| lan.address.as_deref()))
+        .map(str::to_owned);
+    let ok_count = ok_checks.len();
+    let has_facts = !facts.is_empty();
+    let open = model.show_pc_checks;
+    let summary = if open {
+        String::new()
+    } else {
+        match (l, ok_count > 0, has_facts) {
+            (Language::Spanish, true, true) => format!("{ok_count} bien · info"),
+            (Language::Spanish, true, false) => format!("{ok_count} bien"),
+            (Language::Spanish, false, true) => "Info del PC".to_owned(),
+            (Language::English, true, true) => format!("{ok_count} ok · info"),
+            (Language::English, true, false) => format!("{ok_count} ok"),
+            (Language::English, false, true) => "PC info".to_owned(),
+            (_, false, false) => String::new(),
         }
-        y
-    })
+    };
+    let bar_label = if open {
+        t(l, "Show less", "Ver menos")
+    } else {
+        t(l, "Show more", "Ver más")
+    };
+    let mut toggled = false;
+
+    let bottom = kit.soft_group(at.from(y), 0.56, |kit, inside| {
+        let mut cy = inside.y + 11.0;
+        if issues.is_empty() {
+            let row = Rect::new(inside.x, cy, inside.w, 24.0);
+            let mark = Rect::new(inside.x, row.y + 2.0, 20.0, 20.0);
+            kit.plate(mark, 10.0, Finish::Fill(kit.inks.good), 0.80);
+            kit.icon(Icon::Check, 13.0, mark.center(), Color::WHITE);
+            let ip_w = quick_ip
+                .as_deref()
+                .map_or(0.0, |ip| kit.width(ip, SMALL.tabular()) + 10.0);
+            let title_rect = Rect::new(
+                inside.x + 28.0,
+                row.y,
+                (inside.w - 28.0 - ip_w).max(0.0),
+                row.h,
+            );
+            kit.entering(0.88, Point::new(0.0, 0.0), |kit| {
+                kit.line(
+                    title_rect,
+                    0.0,
+                    t(l, "All checks passed", "Todo en orden"),
+                    BODY,
+                    kit.inks.ink,
+                );
+                if let Some(ip) = quick_ip.as_deref() {
+                    let ip_rect = Rect::new(inside.right() - ip_w, row.y, ip_w, row.h);
+                    kit.line(ip_rect, 1.0, ip, SMALL.tabular(), kit.inks.dim);
+                }
+            });
+            cy = row.bottom() + 8.0;
+        }
+
+        if open {
+            if issues.is_empty() {
+                kit.hair(inside.x, cy, inside.w);
+                cy += 2.0;
+            }
+            kit.entering(0.86, Point::new(0.0, 0.0), |kit| {
+                if !ok_checks.is_empty() {
+                    cy = draw_check_rows(kit, l, &ok_checks, inside, cy, 0.82);
+                }
+                if !facts.is_empty() {
+                    if !ok_checks.is_empty() {
+                        kit.hair(inside.x, cy, inside.w);
+                    }
+                    cy = draw_fact_rows(kit, &facts, inside, cy);
+                }
+            });
+            cy += 4.0;
+        }
+
+        let bar = Rect::new(inside.x, cy, inside.w, 28.0);
+        if kit.more_bar("pc-checks-more", bar, bar_label, &summary, open) {
+            toggled = true;
+        }
+        bar.bottom() + 10.0
+    });
+
+    if toggled {
+        model.show_pc_checks = !model.show_pc_checks;
+    }
+    bottom
 }
 
 // ------------------------------------------------------------------ messages

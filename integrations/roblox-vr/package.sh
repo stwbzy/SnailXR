@@ -74,11 +74,64 @@ for so in "${REQUIRED_SHIMS[@]}"; do
     install -m 755 "$BUILD_DIR/$so" "$STAGE/bin/$so"
 done
 
-# Optional bundled shared libs (e.g. libutf8proc built locally on Arch).
-if [[ -d "$DEPS_DIR/lib" ]]; then
-    mkdir -p "$STAGE/lib"
-    cp -a "$DEPS_DIR/lib"/libutf8proc.so* "$STAGE/lib/" 2>/dev/null || true
-    rmdir "$STAGE/lib" 2>/dev/null || true
+# Bundle non-core runtime libraries (SDL3, SDL3_ttf, yaml, utf8proc, elf,
+# minizip, capstone, plutovg/plutosvg) so the companion tarball runs without
+# requiring distro-specific dev/runtime packages. Core OS, GPU, audio, and
+# TLS libraries stay on the host.
+BUNDLE_LIB_PATTERNS=(
+    'libSDL3.so*'
+    'libSDL3_ttf.so*'
+    'libutf8proc.so*'
+    'libyaml-0.so*'
+    'libelf.so*'
+    'libminizip.so*'
+    'libcapstone.so*'
+    'libplutovg.so*'
+    'libplutosvg.so*'
+)
+
+matches_bundle_lib() {
+    local name="$1"
+    local pat
+    for pat in "${BUNDLE_LIB_PATTERNS[@]}"; do
+        # shellcheck disable=SC2053
+        if [[ "$name" == $pat ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+bundle_resolved_libs() {
+    local target="$1"
+    local line soname resolved real_lib
+    while IFS= read -r line; do
+        [[ "$line" == *"=>"* ]] || continue
+        soname="$(awk '{print $1}' <<<"$line")"
+        resolved="$(awk '{print $3}' <<<"$line")"
+        [[ -n "$resolved" && -f "$resolved" ]] || continue
+        if matches_bundle_lib "$soname"; then
+            mkdir -p "$STAGE/lib"
+            if [[ ! -e "$STAGE/lib/$soname" ]]; then
+                real_lib="$(readlink -f -- "$resolved")"
+                install -m 755 "$real_lib" "$STAGE/lib/$soname"
+            fi
+        fi
+    done < <(ldd "$target" 2>/dev/null || true)
+}
+
+for bin in "$STAGE/bin/"*; do
+    if [[ -f "$bin" ]] && file -b "$bin" 2>/dev/null | grep -q 'ELF'; then
+        bundle_resolved_libs "$bin"
+    fi
+done
+# Second pass for transitive bundled deps (e.g. libSDL3_ttf -> libplutosvg -> libplutovg).
+if [[ -d "$STAGE/lib" ]]; then
+    for pass in 1 2; do
+        for lib in "$STAGE/lib/"*.so*; do
+            [[ -f "$lib" ]] && bundle_resolved_libs "$lib"
+        done
+    done
 fi
 
 # Strip absolute build-tree RPATHs and replace with relocatable $ORIGIN paths.
@@ -88,9 +141,16 @@ if command -v patchelf >/dev/null 2>&1; then
             patchelf --set-rpath '$ORIGIN:$ORIGIN/../lib' "$bin" 2>/dev/null || true
         fi
     done
+    if [[ -d "$STAGE/lib" ]]; then
+        for lib in "$STAGE/lib/"*.so*; do
+            if [[ -f "$lib" ]] && file -b "$lib" 2>/dev/null | grep -q 'ELF'; then
+                patchelf --set-rpath '$ORIGIN' "$lib" 2>/dev/null || true
+            fi
+        done
+    fi
 fi
 
-for cfg in roblox_compatibility.json roblox_signing_certificates.json roblox_host_abi_reference.json; do
+for cfg in roblox_compatibility.json roblox_signing_certificates.json roblox_host_abi_reference.json roblox_download_sources.json; do
     [[ -f "$SOURCE_DIR/config/$cfg" ]] || { echo "Missing config: $SOURCE_DIR/config/$cfg" >&2; exit 1; }
     install -m 644 "$SOURCE_DIR/config/$cfg" "$STAGE/config/$cfg"
 done

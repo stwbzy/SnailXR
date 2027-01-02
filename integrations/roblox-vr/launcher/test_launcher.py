@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -332,6 +333,85 @@ class VrOptionsTests(unittest.TestCase):
             override.symlink_to(target)
             with self.assertRaises(launcher.LauncherError):
                 launcher.resolve_compat_file(state=root)
+
+    def test_setup_sober_skips_when_matching_build_is_already_active(self):
+        build_id = SAMPLE_ID.split("-", 1)[1]
+        info = {
+            "elf_build_id": build_id,
+            "base_apk": "/a",
+            "split_apk": "/b",
+            "upstream_profile": {"status": "supported", "version_code": 3222},
+        }
+        with patch.object(launcher, "inspect_sober_apks", return_value=info), \
+             patch.object(launcher, "active_payload", return_value=(SAMPLE_ID, Path("/p"))), \
+             patch.object(launcher, "_stage_apk_pair") as stage, \
+             patch.object(launcher, "_stage_pinned_apks") as dl, \
+             patch.object(launcher, "_run_canary") as canary:
+            result = launcher.setup_sober(Path("/sober"), Path("/compat.json"), {}, [])
+        self.assertEqual(result, SAMPLE_ID)
+        stage.assert_not_called()
+        dl.assert_not_called()
+        canary.assert_not_called()
+
+    def test_setup_sober_stages_and_approves_exact_sober_build(self):
+        build_id = SAMPLE_ID.split("-", 1)[1]
+        info = {
+            "elf_build_id": build_id,
+            "base_apk": "/a",
+            "split_apk": "/b",
+            "upstream_profile": {"status": "supported", "version_code": 3222},
+        }
+        with patch.object(launcher, "inspect_sober_apks", return_value=info), \
+             patch.object(launcher, "active_payload", side_effect=launcher.LauncherError("none")), \
+             patch.object(launcher, "_stage_apk_pair", return_value=SAMPLE_ID) as stage, \
+             patch.object(launcher, "_stage_pinned_apks") as dl, \
+             patch.object(launcher, "_run_canary") as canary:
+            result = launcher.setup_sober(Path("/sober"), Path("/compat.json"), {}, [])
+        self.assertEqual(result, SAMPLE_ID)
+        stage.assert_called_once_with("/a", "/b", Path("/compat.json"), {})
+        dl.assert_not_called()
+        canary.assert_called_once_with(SAMPLE_ID, Path("/compat.json"), {}, [])
+
+    def test_setup_roblox_falls_back_to_pinned_download_when_sober_missing_or_newer(self):
+        build_id = SAMPLE_ID.split("-", 1)[1]
+        pinned = {"version_name": "2.742.1059", "version_code": 3222, "elf_build_id": build_id}
+        newer_sober = {
+            "elf_build_id": "13370089d386084707905b264a71676e09fdd532",
+            "base_apk": "/a",
+            "split_apk": "/b",
+            "upstream_profile": None,
+        }
+        with patch.object(launcher, "inspect_sober_apks", return_value=newer_sober), \
+             patch.object(launcher, "_pinned_download_source", return_value=pinned), \
+             patch.object(launcher, "active_payload", side_effect=launcher.LauncherError("none")), \
+             patch.object(launcher, "_stage_pinned_apks", return_value=(pinned, SAMPLE_ID)) as dl, \
+             patch.object(launcher, "_run_canary") as canary:
+            result = launcher.setup_roblox(Path("/sober"), Path("/compat.json"), {}, [])
+        self.assertEqual(result, SAMPLE_ID)
+        dl.assert_called_once()
+        canary.assert_called_once_with(SAMPLE_ID, Path("/compat.json"), {}, [])
+
+    def test_download_verified_file_rejects_non_https_and_sha_mismatch(self):
+        with tempfile.TemporaryDirectory(prefix="snailxr-dl-") as temporary:
+            dest = Path(temporary) / "base.apk"
+            with self.assertRaises(launcher.LauncherError):
+                launcher._download_verified_file("http://example.com/a.apk", dest, "a" * 64)
+            fake_payload = b"hello-roblox"
+            good_sha = hashlib.sha256(fake_payload).hexdigest()
+            def fake_curl(cmd, **_kwargs):
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(fake_payload)
+                return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            with patch.object(launcher.shutil, "which", return_value="/usr/bin/curl"), \
+                 patch.object(launcher.subprocess, "run", side_effect=fake_curl):
+                launcher._download_verified_file("https://example.com/a.apk", dest, good_sha, len(fake_payload))
+                self.assertTrue(dest.is_file())
+                with self.assertRaises(launcher.LauncherError):
+                    launcher._download_verified_file("https://example.com/a.apk", dest, "0" * 64, len(fake_payload))
+                self.assertFalse(dest.exists())
+
+    def test_setup_parsers_accept_setup_roblox_and_setup_sober(self):
+        self.assertEqual(launcher.parser().parse_args(["setup-sober"]).command, "setup-sober")
+        self.assertEqual(launcher.parser().parse_args(["setup-roblox"]).command, "setup-roblox")
 
 
 if __name__ == "__main__":

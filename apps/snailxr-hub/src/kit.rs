@@ -454,8 +454,18 @@ impl<'a> Kit<'a> {
 
     /// A module as high as what `body` draws in it from the given top: `body` returns the bottom.
     pub fn group(&mut self, at: Rect, body: impl FnOnce(&mut Self, Rect) -> f32) -> f32 {
+        self.soft_group(at, 1.0, body)
+    }
+
+    /// Like [`Kit::group`], with a softer translucent card surface (`alpha` in `0..=1`).
+    pub fn soft_group(
+        &mut self,
+        at: Rect,
+        alpha: f32,
+        body: impl FnOnce(&mut Self, Rect) -> f32,
+    ) -> f32 {
         let first = self.scene.items.len();
-        self.card(at, 18.0);
+        self.plate(at, 18.0, Finish::Fill(self.inks.card), alpha);
         let bottom = body(self, at.inset_xy(16.0, 0.0));
         if let Some(Item::Plate(plate)) = self.scene.items.get_mut(first) {
             plate.rect.h = bottom - at.y;
@@ -612,6 +622,49 @@ impl<'a> Kit<'a> {
                 kit.plate(rect, radius, Finish::Fill(i.quiet), fill_alpha);
             }
             let inner = rect.inset_xy(8.0, 0.0);
+            let sum_w = if summary.is_empty() {
+                0.0
+            } else {
+                kit.width(summary, SMALL.tabular()) + 10.0
+            };
+            let left = Rect::new(inner.x, inner.y, (inner.w - sum_w).max(0.0), inner.h);
+            kit.line(left, 0.0, label, SMALL.bold(), label_ink);
+            if !summary.is_empty() {
+                let right = Rect::new(inner.right() - sum_w, inner.y, sum_w, inner.h);
+                kit.line(right, 1.0, summary, SMALL.tabular(), i.dim);
+            }
+            kit.ring(rect, radius, response);
+        });
+        response.clicked
+    }
+
+    /// A subtle translucent "Show more / Show less" pill bar. True when pressed.
+    pub fn more_bar(
+        &mut self,
+        name: &str,
+        rect: Rect,
+        label: &str,
+        summary: &str,
+        open: bool,
+    ) -> bool {
+        let id = id(name);
+        let response = self.touch(id, rect, false);
+        let hot = self.hot(id, response);
+        let i = self.inks;
+        let radius = rect.h * 0.5;
+        let fill_alpha = if open {
+            0.58 + 0.32 * hot
+        } else {
+            0.40 + 0.40 * hot
+        };
+        let label_ink = if open || response.hovered {
+            i.ink
+        } else {
+            i.dim
+        };
+        self.springy(id, rect, response, |kit| {
+            kit.plate(rect, radius, Finish::Fill(i.quiet), fill_alpha);
+            let inner = rect.inset_xy(12.0, 0.0);
             let sum_w = if summary.is_empty() {
                 0.0
             } else {

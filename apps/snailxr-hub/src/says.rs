@@ -14,8 +14,8 @@ use snail_ui::Language;
 
 use crate::model::{Link, Model, Page, Setup, Ssw};
 use crate::worker::{
-    OBS_INSTALLED, OBS_REMOVED, REGISTERED, ROBLOX_LAUNCHED, UPDATED, UPDATED_LATER, USB_CONNECTED,
-    USB_READY,
+    OBS_INSTALLED, OBS_REMOVED, REGISTERED, ROBLOX_LAUNCHED, ROBLOX_READY, ROBLOX_REMOVED, UPDATED,
+    UPDATED_LATER, USB_CONNECTED, USB_READY,
 };
 
 /// English or Spanish.
@@ -799,6 +799,40 @@ pub fn reason(language: Language, text: &str) -> String {
         }
         OBS_REMOVED => return "Plugin de OBS quitado".to_owned(),
         ROBLOX_LAUNCHED => return "Abriendo Roblox VR".to_owned(),
+        ROBLOX_READY => return "Roblox VR está listo para jugar".to_owned(),
+        ROBLOX_REMOVED => return "Roblox VR quitado".to_owned(),
+        "Roblox updated to a newer build not supported yet" => {
+            return "Roblox se actualizó a una versión nueva aún no compatible. Espera a la próxima actualización del perfil".to_owned();
+        }
+        "Sober Roblox APKs were not found; launch Sober once first" => {
+            return "No se encontraron los archivos de Roblox en Sober. Ábrelo una vez para descargar Roblox".to_owned();
+        }
+        "bubblewrap (bwrap) is required for the Roblox VR sandbox" => {
+            return "Instala bubblewrap (bwrap) para aislar Roblox VR de forma segura".to_owned();
+        }
+        "python3 is required to run the Roblox VR launcher" => {
+            return "Instala python3 para preparar y abrir Roblox VR".to_owned();
+        }
+        "SnailXR OpenXR runtime is missing; reinstall SnailXR first" => {
+            return "Falta el runtime OpenXR de SnailXR. Reinstala SnailXR primero".to_owned();
+        }
+        "curl is required to download Roblox VR" => {
+            return "Instala curl para descargar Roblox VR automáticamente".to_owned();
+        }
+        "tar is required to unpack Roblox VR" => {
+            return "Instala tar para descomprimir Roblox VR".to_owned();
+        }
+        "download verification failed (SHA-256 mismatch)" => {
+            return "La verificación de la descarga falló (SHA-256 no coincide). Inténtalo de nuevo".to_owned();
+        }
+        "could not download the Roblox VR package" => {
+            return "No se pudo descargar el paquete de Roblox VR. Comprueba tu conexión o inténtalo más tarde".to_owned();
+        }
+        "another Roblox VR setup is already running" => {
+            return "Ya hay una instalación de Roblox VR en curso".to_owned();
+        }
+        "could not open browser" => return "No se pudo abrir el navegador".to_owned(),
+        "could not launch Sober" => return "No se pudo abrir Sober".to_owned(),
         "no clipboard available" => return "No se puede usar el portapapeles".to_owned(),
         "Connect this PC to the headset's local network so the firewall rule knows which network to allow" => {
             return "Conecta este PC a la red local del visor para que el cortafuegos sepa qué red permitir"

@@ -44,8 +44,8 @@ USAGE:
   snailxr-hub-cli obs status|install|uninstall
                                               the «SnailXR (VR view)» source in native OBS and/or the
                                               OBS Flatpak (no root; restart OBS afterwards)
-  snailxr-hub-cli roblox status|import-sober|launch [--quality balanced|quality|performance|legacy]
-                                              inspect or launch the optional Roblox VR bridge
+  snailxr-hub-cli roblox status|setup|import-sober|launch|uninstall [--quality balanced|quality|performance|legacy]
+                                              inspect, set up, launch, or remove the optional Roblox VR bridge
 
   snailxr-hub-cli usb [connect]               a Quest on a USB cable: forward the server ports with
                                               `adb reverse` and say what the cable negotiated (`connect`
@@ -389,6 +389,27 @@ pub fn roblox_command(
             let status = roblox_vr::status(places);
             let _ = write!(out, "{}", roblox_vr::describe(&status));
             Ok(i32::from(!status.ready()))
+        }
+        "setup" => {
+            finish(&owned, out)?;
+            let status = roblox_vr::setup(places, |stage| {
+                let msg = match stage {
+                    roblox_vr::SetupStage::Downloading => "Downloading Roblox VR companion...",
+                    roblox_vr::SetupStage::InstallingBridge => "Verifying and installing bridge...",
+                    roblox_vr::SetupStage::PreparingRoblox => {
+                        "Preparing Roblox from Sober (this takes ~20s)..."
+                    }
+                };
+                let _ = writeln!(out, "{msg}");
+            })?;
+            let _ = write!(out, "{}", roblox_vr::describe(&status));
+            Ok(i32::from(!status.ready()))
+        }
+        "uninstall" => {
+            finish(&owned, out)?;
+            let status = roblox_vr::uninstall(places)?;
+            let _ = write!(out, "{}", roblox_vr::describe(&status));
+            Ok(0)
         }
         "import-sober" => {
             finish(&owned, out)?;

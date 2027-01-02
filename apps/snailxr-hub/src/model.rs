@@ -183,8 +183,10 @@ pub struct Model {
     pub obs_busy: bool,
     /// How the optional Roblox VR companion bridge stands; `None` until read.
     pub roblox: Option<snail_hub_core::roblox_vr::Status>,
-    /// Launching Roblox VR was asked and not answered yet.
+    /// Launching, installing, or removing Roblox VR was asked and not answered yet.
     pub roblox_busy: bool,
+    /// Current progress stage of the one-click Roblox VR setup, if running.
+    pub roblox_stage: Option<snail_hub_core::roblox_vr::SetupStage>,
     /// A 1-click USB connect attempt is running.
     pub usb_busy: bool,
     /// The administrator steps that would fix them.
@@ -195,6 +197,8 @@ pub struct Model {
     pub reading_script: bool,
     /// The per-stage performance breakdown ("Show details" / "Ver detalles") is open.
     pub show_perf_details: bool,
+    /// The healthy PC checks and PC info ("Show more" / "Ver más") are expanded.
+    pub show_pc_checks: bool,
     /// The last result message.
     pub notice: Option<Notice>,
     /// The last thing copied, and when.
@@ -231,11 +235,13 @@ impl Model {
             obs_busy: false,
             roblox: None,
             roblox_busy: false,
+            roblox_stage: None,
             usb_busy: false,
             script: None,
             script_asked: false,
             reading_script: false,
             show_perf_details: false,
+            show_pc_checks: false,
             notice: None,
             copied: None,
             leaving: false,
@@ -320,9 +326,20 @@ impl Model {
                 changed
             }
             Update::RobloxVr(status) => {
-                let changed = self.roblox.as_ref() != Some(&*status) || self.roblox_busy;
+                let changed = self.roblox.as_ref() != Some(&*status)
+                    || self.roblox_busy
+                    || self.roblox_stage.is_some();
                 self.roblox = Some(*status);
                 self.roblox_busy = false;
+                self.roblox_stage = None;
+                changed
+            }
+            Update::RobloxVrStage(stage) => {
+                let changed = self.roblox_stage != stage || (stage.is_some() && !self.roblox_busy);
+                self.roblox_stage = stage;
+                if stage.is_some() {
+                    self.roblox_busy = true;
+                }
                 changed
             }
             Update::Script(script) => {
