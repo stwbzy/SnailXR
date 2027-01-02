@@ -24,7 +24,7 @@ const QUEUE_LOW_NS: u64 = 20 * MS;
 const MIN_BACKLOG: u64 = 16;
 /// Share of what arrives that is sent while the queue empties, and after.
 const DRAIN_SHARE: f32 = 0.5;
-const CRUISE_SHARE: f32 = 0.85;
+const CRUISE_SHARE: f32 = 0.7;
 /// The network is measured again during this much of the draining.
 const MEASURE_NS: u64 = 450 * MS;
 /// After this much, a delay with no more arriving than is sent is no queue:
@@ -35,10 +35,28 @@ const NO_QUEUE_SHARE: f32 = 0.75;
 const BASE_WINDOW_NS: u64 = 10_000 * MS;
 /// Growth each report, and how close to the last limit it goes freely.
 const GROWTH: f32 = 1.06;
-const KNOWN_SHARE: f32 = 0.9;
-/// Wait before trying past the last limit; doubles each time that fails.
-const FIRST_PROBE_NS: u64 = 2_000 * MS;
+const KNOWN_SHARE: f32 = 0.85;
+/// On a narrow network many reports catch a frame halfway. This many in a row
+/// without one mean it is wide again, and the limit goes up at once. It takes
+/// twice as many each time the network gets full again soon after.
+const CLEAR_REPORTS: u8 = 10;
+const MOST_CLEAR_REPORTS: u8 = 80;
+const CLEAR_NS: u64 = 5 * MS;
+const CLEAR_BACKLOG: u64 = 4;
+/// Without that sign, wait before trying past the last limit; doubles each
+/// time that fails.
+const FIRST_PROBE_NS: u64 = 4_000 * MS;
 const LAST_PROBE_NS: u64 = 30_000 * MS;
+/// Otherwise one step at a time: after each the encoder makes frames
+/// too big for a while, which would look like a full network.
+const STEP_NS: u64 = 600 * MS;
+/// A single report with this queue ends the try.
+const QUEUE_PROBE_NS: u64 = 30 * MS;
+/// Well past the last limit without a queue the network is another one.
+const NEW_NETWORK_SHARE: f32 = 1.25;
+const FAST_GROWTH: f32 = 1.15;
+/// After this long without a full network the next one starts afresh.
+const FORGET_NS: u64 = 30_000 * MS;
 const MIN_LIMIT_BPS: f32 = 5_000_000.0;
 /// Reports the delivered rate is the best of, so one short cut does not count.
 const DELIVERED_REPORTS: usize = 2;
@@ -92,18 +110,28 @@ pub struct LinkBrake {
     last: Option<VideoFeedback>,
     /// Packets its count never includes: those lost before the first it saw.
     unseen: u64,
+    /// Packets a second, parity included, as all that follows: parity changes
+    /// with the loss, and what it takes the video cannot have.
     delivered: [f32; DELIVERED_REPORTS],
+    /// Encoded video in each packet, parity left out, in bits.
+    video_bits: f32,
     /// Shortest delays of the current and the previous half window.
     base: [u64; 2],
     base_since_ns: u64,
     high_reports: u8,
+    clear_reports: u8,
+    clear_needed: u8,
+    /// Went up because of them since the network was last full.
+    opened: bool,
     queue_ns: u64,
+    queued: bool,
     phase: Phase,
-    limit_bps: f32,
+    limit: f32,
     /// Where the network was last found full.
-    ceiling_bps: f32,
+    ceiling: f32,
     probe_wait_ns: u64,
     probe_at_ns: u64,
+    stepped_at_ns: u64,
 }
 
 impl Default for LinkBrake {
@@ -117,15 +145,21 @@ impl Default for LinkBrake {
             last: None,
             unseen: u64::MAX,
             delivered: [0.0; DELIVERED_REPORTS],
+            video_bits: 0.0,
             base: [u64::MAX; 2],
             base_since_ns: 0,
             high_reports: 0,
+            clear_reports: 0,
+            clear_needed: CLEAR_REPORTS,
+            opened: false,
             queue_ns: 0,
+            queued: false,
             phase: Phase::Off { since_ns: 0 },
-            limit_bps: 0.0,
-            ceiling_bps: f32::INFINITY,
+            limit: 0.0,
+            ceiling: f32::INFINITY,
             probe_wait_ns: FIRST_PROBE_NS,
             probe_at_ns: 0,
+            stepped_at_ns: 0,
         }
     }
 }
@@ -133,12 +167,22 @@ impl Default for LinkBrake {
 impl LinkBrake {
     /// Most the encoder may use, if the brake is on.
     pub fn limit_bps(&self) -> Option<u32> {
-        (!matches!(self.phase, Phase::Off { .. })).then_some(self.limit_bps as u32)
+        (!matches!(self.phase, Phase::Off { .. })).then(|| self.video_bps(self.limit))
+    }
+
+    fn video_bps(&self, packets: f32) -> u32 {
+        (packets * self.video_bits).max(MIN_LIMIT_BPS) as u32
     }
 
     /// Time packets spend in the queue of the network, at the last report.
     pub fn queue_ns(&self) -> u64 {
         self.queue_ns
+    }
+
+    /// The network had a queue at one of the last two reports: what was lost
+    /// in between did not fit.
+    pub fn was_full(&self) -> bool {
+        self.queued
     }
 
     /// A frame of `stream` left in `packets` packets, parity included.
@@ -183,54 +227,76 @@ impl LinkBrake {
         if elapsed_ns == 0 || feedback.expected_packets < last.expected_packets {
             return None;
         }
-        let delay_ns = self.oldest_missing_ns(feedback.expected_packets, now_ns);
+        let waiting_ns = self.oldest_missing_ns(feedback.expected_packets, CLEAR_BACKLOG, now_ns);
+        let delay_ns = self.oldest_missing_ns(feedback.expected_packets, MIN_BACKLOG, now_ns);
         self.learn_base(delay_ns, now_ns);
-        self.queue_ns = delay_ns.saturating_sub(self.base_ns());
+        self.clear_reports = if waiting_ns < self.base_ns() + CLEAR_NS {
+            self.clear_reports.saturating_add(1)
+        } else {
+            0
+        };
 
-        // What arrived, as encoded video: parity and headers left out.
         let received = feedback
             .received_packets
             .saturating_sub(last.received_packets);
-        // Parity changes with the loss, so only the packets since the last report.
-        let (packets, video_bytes) = self.reported;
-        let per_packet = if self.packets > packets {
-            (self.video_bytes - video_bytes) as f32 / (self.packets - packets) as f32
-        } else {
-            self.video_bytes as f32 / self.packets.max(1) as f32
-        };
-        self.reported = (self.packets, self.video_bytes);
         self.delivered.rotate_right(1);
-        self.delivered[0] = received as f32 * per_packet * 8.0 * 1e9 / elapsed_ns as f32;
+        self.delivered[0] = received as f32 * 1e9 / elapsed_ns as f32;
+        // Only the packets since the last report: parity follows the loss.
+        let (packets, video_bytes) = self.reported;
+        if self.packets > packets {
+            let bits =
+                (self.video_bytes - video_bytes) as f32 * 8.0 / (self.packets - packets) as f32;
+            self.video_bits = if self.video_bits > 0.0 {
+                (self.video_bits + bits) / 2.0
+            } else {
+                bits
+            };
+        }
+        self.reported = (self.packets, self.video_bytes);
+        if self.video_bits <= 0.0 {
+            return None;
+        }
 
+        let queued_before = self.queue_ns >= QUEUE_LOW_NS;
+        self.queue_ns = delay_ns.saturating_sub(self.base_ns());
+        self.queued = queued_before || self.queue_ns >= QUEUE_LOW_NS;
         if self.queue_ns >= QUEUE_HIGH_NS {
             self.high_reports = self.high_reports.saturating_add(1);
         } else {
             self.high_reports = 0;
         }
         let full = self.high_reports >= 2 || self.queue_ns >= QUEUE_VERY_HIGH_NS;
-        self.step(full, wanted_bps as f32, now_ns)
+        let wanted = wanted_bps as f32 / self.video_bits;
+        self.step(full, queued_before, wanted, now_ns)
     }
 
-    fn step(&mut self, full: bool, wanted: f32, now_ns: u64) -> Option<BrakeEvent> {
+    fn step(
+        &mut self,
+        full: bool,
+        queued_before: bool,
+        wanted: f32,
+        now_ns: u64,
+    ) -> Option<BrakeEvent> {
+        let least = MIN_LIMIT_BPS / self.video_bits;
         let arrives = self.delivered.iter().copied().fold(0.0, f32::max);
         match self.phase {
             Phase::Off { .. } | Phase::Cruise if full => {
                 let was_off = matches!(self.phase, Phase::Off { .. });
-                let before = if was_off { wanted } else { self.limit_bps };
-                self.ceiling_bps = arrives.min(before);
+                let before = if was_off { wanted } else { self.limit };
+                self.ceiling = arrives.min(before);
                 self.phase = Phase::Drain { since_ns: now_ns };
-                self.limit_bps = (self.ceiling_bps * DRAIN_SHARE).max(MIN_LIMIT_BPS);
-                if self.probe_at_ns > 0 && now_ns >= self.probe_at_ns {
-                    self.probe_wait_ns = (self.probe_wait_ns * 2).min(LAST_PROBE_NS);
-                }
+                self.limit = (self.ceiling * DRAIN_SHARE).max(least);
+                self.wait_longer(now_ns);
                 return was_off.then_some(BrakeEvent::On {
-                    limit_bps: self.limit_bps as u32,
+                    limit_bps: self.video_bps(self.limit),
                     queue_ms: (self.queue_ns / MS) as u32,
                 });
             }
             Phase::Off { since_ns } => {
-                if now_ns.saturating_sub(since_ns) >= LAST_PROBE_NS {
+                if now_ns.saturating_sub(since_ns) >= FORGET_NS {
                     self.probe_wait_ns = FIRST_PROBE_NS;
+                    self.clear_needed = CLEAR_REPORTS;
+                    self.opened = false;
                     self.probe_at_ns = 0;
                 }
             }
@@ -238,12 +304,12 @@ impl LinkBrake {
                 let drained_ns = now_ns.saturating_sub(since_ns);
                 // A real queue keeps delivering all the network can carry.
                 let longer_way = drained_ns >= DRAIN_CHECK_NS
-                    && self.delivered[0] < self.ceiling_bps * NO_QUEUE_SHARE;
+                    && self.delivered[0] < self.ceiling * NO_QUEUE_SHARE;
                 if self.queue_ns >= QUEUE_LOW_NS && !longer_way {
                     if drained_ns <= MEASURE_NS {
                         // The first measure may hold frames of a better network.
-                        self.ceiling_bps = self.ceiling_bps.min(arrives);
-                        self.limit_bps = (self.ceiling_bps * DRAIN_SHARE).max(MIN_LIMIT_BPS);
+                        self.ceiling = self.ceiling.min(arrives);
+                        self.limit = (self.ceiling * DRAIN_SHARE).max(least);
                     }
                     return None;
                 }
@@ -255,21 +321,40 @@ impl LinkBrake {
                 }
                 self.high_reports = 0;
                 self.phase = Phase::Cruise;
-                self.limit_bps = (self.ceiling_bps * CRUISE_SHARE).max(MIN_LIMIT_BPS);
+                self.stepped_at_ns = now_ns;
+                self.limit = (self.ceiling * CRUISE_SHARE).max(least);
                 self.probe_at_ns = now_ns + self.probe_wait_ns;
             }
             Phase::Cruise => {
-                let known = (self.ceiling_bps * KNOWN_SHARE).max(MIN_LIMIT_BPS);
+                let known = (self.ceiling * KNOWN_SHARE).max(least);
                 if self.queue_ns >= QUEUE_LOW_NS {
+                    // Too far: back to what fitted, before anything is lost.
+                    if self.limit > known && (queued_before || self.queue_ns >= QUEUE_PROBE_NS) {
+                        self.wait_longer(now_ns);
+                        let fitted = self.limit / (GROWTH * GROWTH);
+                        self.ceiling = if queued_before {
+                            fitted.max(self.delivered[0].min(self.limit))
+                        } else {
+                            fitted
+                        };
+                        self.limit = (self.ceiling * CRUISE_SHARE).max(least);
+                        self.probe_at_ns = now_ns + self.probe_wait_ns;
+                    }
                     return None;
                 }
-                let next = self.limit_bps * GROWTH;
-                if next <= known || now_ns >= self.probe_at_ns {
-                    self.limit_bps = next;
+                let clear = self.clear_reports >= self.clear_needed;
+                self.opened |= clear;
+                if clear || self.limit >= self.ceiling * NEW_NETWORK_SHARE {
+                    self.limit *= FAST_GROWTH;
+                } else if (self.limit * GROWTH <= known || now_ns >= self.probe_at_ns)
+                    && now_ns.saturating_sub(self.stepped_at_ns) >= STEP_NS
+                {
+                    self.limit *= GROWTH;
+                    self.stepped_at_ns = now_ns;
                 }
-                if self.limit_bps >= wanted {
+                if self.limit >= wanted {
                     self.phase = Phase::Off { since_ns: now_ns };
-                    self.ceiling_bps = f32::INFINITY;
+                    self.ceiling = f32::INFINITY;
                     return Some(BrakeEvent::Off);
                 }
             }
@@ -277,13 +362,23 @@ impl LinkBrake {
         None
     }
 
+    /// The last try past the limit failed.
+    fn wait_longer(&mut self, now_ns: u64) {
+        if std::mem::take(&mut self.opened) {
+            self.clear_needed = (self.clear_needed * 2).min(MOST_CLEAR_REPORTS);
+        }
+        if self.probe_at_ns > 0 && now_ns >= self.probe_at_ns {
+            self.probe_wait_ns = (self.probe_wait_ns * 2).min(LAST_PROBE_NS);
+        }
+    }
+
     /// Age of the oldest packet sent that the headset has not seen pass.
-    fn oldest_missing_ns(&mut self, expected: u64, now_ns: u64) -> u64 {
+    fn oldest_missing_ns(&mut self, expected: u64, backlog: u64, now_ns: u64) -> u64 {
         let seen = expected + self.unseen;
         while self.frames.front().is_some_and(|f| f.packets <= seen) {
             self.frames.pop_front();
         }
-        if self.packets.saturating_sub(seen) < MIN_BACKLOG {
+        if self.packets.saturating_sub(seen) < backlog {
             return 0;
         }
         self.frames
@@ -422,6 +517,26 @@ mod tests {
         net.run(12_000, 400.0, 2);
         assert_eq!(net.brake.limit_bps(), None);
         assert_eq!(net.events.len(), 2, "{:?}", net.events);
+    }
+
+    /// A network that keeps coming and going is not trusted as fast each time.
+    #[test]
+    fn a_relapse_makes_it_wait_longer() {
+        let mut net = Net::new();
+        net.run(3_000, 400.0, 2);
+        let mut waits = Vec::new();
+        for _ in 0..3 {
+            net.run(3_000, 30.0, 2);
+            assert!(net.brake.limit_bps().is_some());
+            let back = net.now_ms;
+            while net.brake.limit_bps().is_some() {
+                net.run(200, 400.0, 2);
+                assert!(net.now_ms - back < 20_000);
+            }
+            waits.push(net.now_ms - back);
+        }
+        assert!(waits[0] < 5_500, "{waits:?}");
+        assert!(waits[2] > waits[0] + 2_000, "{waits:?}");
     }
 
     /// Farther away is not full: after a check the bitrate comes back.

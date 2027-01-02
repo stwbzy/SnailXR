@@ -2687,7 +2687,6 @@ impl M7SyntheticServer {
                         }
                         DatagramOutcome::Accepted(Channel::Telemetry) => {
                             if let Some(fb) = session.receiver.latest_video_feedback() {
-                                fec_policy.observe(fb);
                                 if let Some(live_run) = live.as_ref() {
                                     if let (Some(brake), Some(ctrl)) =
                                         (link_brake.as_mut(), &dynamic_ctrl)
@@ -2717,6 +2716,11 @@ impl M7SyntheticServer {
                                             *guard = Some((fb, self.keep_for_nack));
                                         }
                                     }
+                                }
+                                if link_brake.as_ref().is_some_and(crate::LinkBrake::was_full) {
+                                    fec_policy.skip(fb);
+                                } else {
+                                    fec_policy.observe(fb);
                                 }
                             }
                             if let (Some(tel), Some(live_run)) =

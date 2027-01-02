@@ -22,7 +22,6 @@ use crate::video::{
 
 const MS: u64 = 1_000_000;
 const SECOND: u64 = 1_000 * MS;
-const FRAME_NS: u64 = SECOND / 72;
 /// From leaving the encoder to the display time it is meant for.
 const LEAD_NS: u64 = 25 * MS;
 const TICK_NS: u64 = 250_000;
@@ -49,6 +48,8 @@ enum Protection {
 #[derive(Clone, Copy, Debug)]
 struct Scenario {
     network: &'static str,
+    /// Images per second the game makes.
+    fps: u64,
     frame_bytes: usize,
     keyframe_bytes: usize,
     seconds: u64,
@@ -64,6 +65,10 @@ struct Scenario {
 struct Outcome {
     shown_per_second: f64,
     longest_freeze_ms: u64,
+    /// Of more than 100 ms.
+    freezes: usize,
+    /// Last moment with the brake on.
+    braked_until_ms: u64,
     keyframes: u64,
     /// With parity and what is sent again.
     sent_mbps: f64,
@@ -113,6 +118,7 @@ struct Sent {
 /// are up to half again too big for a while, and always a little. Raises wait
 /// as in `frame_host/budget.rs`.
 struct Encoder {
+    fps: u64,
     rate_bps: f32,
     changed_at: u64,
 }
@@ -129,7 +135,7 @@ impl Encoder {
         }
         let limited = self.rate_bps < wanted_bps || self.changed_at > 0;
         let excess = if limited {
-            let frames = (now - self.changed_at) as f32 / FRAME_NS as f32;
+            let frames = (now - self.changed_at) as f32 / (SECOND / self.fps) as f32;
             0.1 + 0.4 * (1.0 - frames / 20.0).max(0.0)
         } else {
             0.0
@@ -141,6 +147,7 @@ impl Encoder {
 /// The reference chain as the network thread of the headset follows it.
 #[derive(Debug, Default)]
 struct Decoder {
+    frame_ns: u64,
     awaiting_keyframe: bool,
     outstanding: bool,
     requested_at: u64,
@@ -179,7 +186,7 @@ impl Decoder {
                 self.last_good = id;
                 self.shown_at.push(now);
                 if now >= LIMIT_AT_NS {
-                    self.delays.push(now - start_of(id));
+                    self.delays.push(now - start_of(id, self.frame_ns));
                 }
             }
         }
@@ -198,17 +205,17 @@ fn headset(ns: u64) -> TimestampNs {
     TimestampNs::new(ClockDomain::Headset, ns)
 }
 
-fn start_of(frame: u64) -> u64 {
-    5 * MS + (frame - 1) * FRAME_NS
+fn start_of(frame: u64, frame_ns: u64) -> u64 {
+    5 * MS + (frame - 1) * frame_ns
 }
 
-fn first_shard(frame: u64, keyframe: bool) -> [u8; MAX_VIDEO_SHARD_BYTES] {
+fn first_shard(frame: u64, started: u64, keyframe: bool) -> [u8; MAX_VIDEO_SHARD_BYTES] {
     let mut shard = [0; MAX_VIDEO_SHARD_BYTES];
     let metadata = FrameMetadata {
         frame_id: FrameId::new(frame),
         config_revision: 1,
-        source_time: TimestampNs::new(ClockDomain::Pc, start_of(frame)),
-        target_display_time: headset(start_of(frame) + LEAD_NS),
+        source_time: TimestampNs::new(ClockDomain::Pc, started),
+        target_display_time: headset(started + LEAD_NS),
         render_pose_time: headset(1),
         render_pose: Pose::IDENTITY,
         reference_space_generation: 1,
@@ -232,6 +239,8 @@ fn run(scenario: Scenario) -> Outcome {
         Link::new(network, scenario.seed),
         Link::new(network, scenario.seed ^ 0x55),
     );
+    let frame_ns = SECOND / scenario.fps;
+    let start_of = |frame| start_of(frame, frame_ns);
     let stream = StreamId::new(1).unwrap();
     let mut assembler = SyntheticAssembler::new(AssemblerConfig {
         maximum_frame_bytes: MAX_PCVR_FRAME_BYTES,
@@ -248,23 +257,29 @@ fn run(scenario: Scenario) -> Outcome {
     }
     let rtt_ns = 2 * network.base_delay_us * 1_000;
     // Real parity of the metadata shard; the rest of a frame is zeros.
-    let mut parities: Vec<Vec<u8>> = vec![Vec::new(); scenario.seconds as usize * 72 + 1];
+    let mut parities: Vec<Vec<u8>> =
+        vec![Vec::new(); (scenario.seconds * scenario.fps) as usize + 1];
     let mut policy = FecPolicy::new();
-    let frames = scenario.seconds * 72;
+    let frames = scenario.seconds * scenario.fps;
     let end = start_of(frames);
     let mut sent = vec![Sent::default(); frames as usize + 1];
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder {
+        frame_ns,
+        ..Decoder::default()
+    };
     let mut force_keyframe = true;
     let mut last_keyframe: Option<(u64, u64)> = None;
     let mut brake = LinkBrake::default();
     let mut encoder = Encoder {
-        rate_bps: (scenario.frame_bytes * 8 * 72) as f32,
+        fps: scenario.fps,
+        rate_bps: (scenario.frame_bytes * 8 * scenario.fps as usize) as f32,
         changed_at: 0,
     };
     // As the headset counts them: up to the newest packet it has seen.
     let (mut expected, mut received, mut feedbacks) = (0_u64, 0_u64, 0_u32);
     let mut seen = std::collections::HashSet::new();
     let mut packets_sent = 0_u64;
+    let mut braked_until = 0;
     let (mut keyframes, mut bytes_after) = (0_u64, 0_u64);
 
     let mut events = BinaryHeap::new();
@@ -294,7 +309,7 @@ fn run(scenario: Scenario) -> Outcome {
                 } else {
                     scenario.frame_bytes
                 };
-                let wanted_bps = (scenario.frame_bytes * 8 * 72) as u32;
+                let wanted_bps = (scenario.frame_bytes * 8 * scenario.fps as usize) as u32;
                 let limit = brake.limit_bps().filter(|_| scenario.brake);
                 let share = encoder.next(wanted_bps as f32, limit, now);
                 let total = FRAME_METADATA_LEN + (nominal as f32 * share) as usize;
@@ -303,7 +318,7 @@ fn run(scenario: Scenario) -> Outcome {
                     .plan(scenario.protection != Protection::Xor)
                     .for_frame(data, u16::MAX);
                 parities[frame as usize] = vec![0; usize::from(parity) * MAX_VIDEO_SHARD_BYTES];
-                let first = first_shard(frame, keyframe);
+                let first = first_shard(frame, start_of(frame), keyframe);
                 match blocks {
                     Some(blocks) => fec_rs::add_to_parity(
                         &mut parities[frame as usize],
@@ -367,7 +382,7 @@ fn run(scenario: Scenario) -> Outcome {
                 let first;
                 let zeros = [0_u8; MAX_VIDEO_SHARD_BYTES];
                 let payload: &[u8] = if shard == 0 {
-                    first = first_shard(frame, keyframe);
+                    first = first_shard(frame, start_of(frame), keyframe);
                     &first
                 } else if shard >= data {
                     &parities[frame as usize][parity_from..][..MAX_VIDEO_SHARD_BYTES]
@@ -443,10 +458,17 @@ fn run(scenario: Scenario) -> Outcome {
                     dropped_frames: 0,
                     maximum_sequence_gap: 0,
                 };
-                policy.observe(feedback);
-                let wanted_bps = (scenario.frame_bytes * 8 * 72) as u32;
+                let wanted_bps = (scenario.frame_bytes * 8 * scenario.fps as usize) as u32;
                 let before = brake.limit_bps();
                 brake.observe(feedback, wanted_bps, now);
+                if scenario.brake && brake.was_full() {
+                    policy.skip(feedback);
+                } else {
+                    policy.observe(feedback);
+                }
+                if before.is_some() {
+                    braked_until = now;
+                }
                 if std::env::var_os("TRAZA").is_some() && before != brake.limit_bps() {
                     println!(
                         "{:>6} ms queue {:>3} ms limit {:?}",
@@ -495,9 +517,16 @@ fn run(scenario: Scenario) -> Outcome {
         .chain(decoder.shown_at.into_iter().filter(|at| *at > LIMIT_AT_NS))
         .chain([end])
         .collect();
+    if std::env::var_os("TRAZA").is_some() {
+        for w in shown.windows(2).filter(|w| w[1] - w[0] > 100 * MS) {
+            println!("PARADA {} ms durante {} ms", w[0] / MS, (w[1] - w[0]) / MS);
+        }
+    }
     Outcome {
         shown_per_second: (shown.len() - 2) as f64 / after,
         longest_freeze_ms: shown.windows(2).map(|w| w[1] - w[0]).max().unwrap() / MS,
+        freezes: shown.windows(2).filter(|w| w[1] - w[0] > 100 * MS).count(),
+        braked_until_ms: braked_until / MS,
         keyframes,
         sent_mbps: bytes_after as f64 * 8.0 / 1e6 / after,
         p95_ms: decoder.delays.get(p95).map_or(0, |ns| ns / MS),
@@ -507,6 +536,7 @@ fn run(scenario: Scenario) -> Outcome {
 fn benchmark(network: &'static str) -> Scenario {
     Scenario {
         network,
+        fps: 72,
         frame_bytes: 170_000,
         keyframe_bytes: 1_190_000,
         seconds: 10,
@@ -608,6 +638,39 @@ fn resends_repair_bursts() {
     });
     assert!(resend.shown_per_second > 70.0, "{resend:?}");
     assert!(resend.keyframes < parity.keyframes, "{resend:?} {parity:?}");
+}
+
+/// What was on the headset in the test of 2027-01-01.
+fn headset_test(seed: u64) -> Scenario {
+    Scenario {
+        fps: 33,
+        frame_bytes: 117_000,
+        keyframe_bytes: 242_000,
+        seconds: 50,
+        seed,
+        protection: Protection::ReedSolomon,
+        ..benchmark("prueba-20")
+    }
+}
+
+/// The brake used to go past the limit every few seconds (6 or 7 stops) and
+/// took 10 s to let go once the network was back.
+#[test]
+fn a_network_that_stays_narrow_stops_the_picture_once() {
+    for seed in 1..=3 {
+        let outcome = run(headset_test(seed));
+        assert!(outcome.freezes <= 4, "{outcome:?}");
+        assert!(outcome.longest_freeze_ms <= 700, "{outcome:?}");
+        assert!(outcome.braked_until_ms <= 33_000 + 4_500, "{outcome:?}");
+    }
+}
+
+#[test]
+#[ignore = "prints"]
+fn headset_test_table() {
+    for seed in 1..=5 {
+        println!("{:?}", run(headset_test(seed)));
+    }
 }
 
 #[test]

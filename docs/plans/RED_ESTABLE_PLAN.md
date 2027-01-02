@@ -212,6 +212,23 @@ Simulador, 17 s tras el cambio, media de 3 semillas, con el exceso medido del co
 
 **Queda por ver en el visor:** la red del simulador es un modelo con 120 ms de cola, no una grabación.
 
+**Ajustado tras la prueba en el visor (2027-01-01):** con 20 Mbps durante 30 s hubo 4 congelamientos grandes y 90
+fotogramas perdidos, y el freno tardó 17 s en soltar. El perfil `prueba-20` del simulador repite las cuatro rachas.
+- El límite cuenta paquetes, no vídeo: la paridad subía tras cada choque y volvía a llenar la red.
+- Lo que tira una cola llena ya no sube la paridad (`FecPolicy::skip`).
+- Tras vaciar la cola sigue al 70 % y sube de 6 en 6 %, cada 600 ms. Por encima de lo conocido, a la primera señal de
+  cola (30 ms) vuelve atrás. Espera entre tanteos: 4 a 30 s.
+- Diez avisos seguidos sin pillar un fotograma a medias: la red vuelve a ser ancha y sube un 15 % por aviso. Si recae
+  en menos de 30 s, la próxima vez pide el doble de avisos.
+
+| Simulador, 33 img/s y 31 Mbps, 5 semillas | Antes | Ahora |
+|---|---|---|
+| Paradas de más de 0,1 s | 6-7 | 3-4 (una de 0,64 s al caer la red; las demás, 0,14 s) |
+| Hasta soltar el freno | 10-11 s | 3,4 s |
+
+A cambio, mientras tantea menos, el vídeo usa algo menos de la red estrecha (ancho de 60 Mbps: 45 en vez de 48).
+En `va-y-viene` salen 67,3 img/s y 6 keyframes, en vez de 68,0 y 5.
+
 ### RED-4 · Paridad y reenvío
 - **Paridad Reed-Solomon** (`fec_rs`, `REED_SOLOMON_VIDEO_FEC`): bloques intercalados de unos 64 trozos; cada trozo de
   paridad sustituye a cualquiera de su bloque. Encendida si las dos partes la conocen; `SNAILXR_REED_SOLOMON=0` la quita

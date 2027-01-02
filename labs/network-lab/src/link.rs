@@ -165,6 +165,20 @@ pub const PROFILES: &[LinkProfile] = &[
         good_loss_ppm: 50_000,
         ..CLEAN
     },
+    LinkProfile {
+        name: "prueba-20",
+        description: "the headset test of 2027-01-01: 20 Mbps for 30 s, then good again",
+        rate: &[
+            GOOD_START,
+            step(20),
+            RateStep {
+                at_ms: 33_000,
+                mbps: 900,
+            },
+        ],
+        queue_ms: 100,
+        ..CLEAN
+    },
 ];
 
 const GOOD_START: RateStep = RateStep {

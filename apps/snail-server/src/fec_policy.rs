@@ -94,6 +94,17 @@ impl FecPolicy {
         self.loss_permille
     }
 
+    /// A snapshot taken while the network was full. What its queue drops is no
+    /// reason for more parity, which would only fill it further.
+    pub fn skip(&mut self, feedback: VideoFeedback) {
+        self.baseline = Some(Baseline {
+            stream_id: feedback.stream_id,
+            sequence: feedback.sequence,
+            expected: feedback.expected_packets,
+            shortfall: feedback.packet_shortfall,
+        });
+    }
+
     /// Folds one feedback snapshot in. Repeated or older snapshots and a new
     /// stream generation (whose counters restart) only move the baseline.
     pub fn observe(&mut self, feedback: VideoFeedback) {
@@ -167,6 +178,17 @@ mod tests {
             policy.observe(feedback(step, u64::from(step) * 1_000, 0));
         }
         assert_eq!(policy.ratio_permille(), MIN_FEC_RATIO_PERMILLE);
+    }
+
+    #[test]
+    fn what_a_full_network_drops_does_not_count() {
+        let mut policy = FecPolicy::new();
+        policy.observe(feedback(0, 0, 0));
+        policy.skip(feedback(1, 1_000, 300));
+        policy.observe(feedback(2, 2_000, 300));
+        assert_eq!(policy.loss_permille(), 0);
+        policy.observe(feedback(3, 3_000, 350));
+        assert!(policy.loss_permille() > 30);
     }
 
     #[test]

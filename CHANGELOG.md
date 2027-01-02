@@ -26,6 +26,7 @@ Protocol: `v0.33`. Older hosts and headsets keep working, without the changes be
 ### Fixed
 
 - Changing only the codec or the foveation no longer shows (and saves) a render scale of 100 % while the game goes on at its manual scale.
+- **Emergency brake on a narrow network**: it no longer fills the network again every few seconds, and lets go about 3 s after the network recovers.
 
 ## [0.4.1] - 2026-12-30
 
