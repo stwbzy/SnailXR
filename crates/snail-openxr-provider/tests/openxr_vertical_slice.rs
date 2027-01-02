@@ -659,6 +659,53 @@ fn godot_unity_full_openxr_session_over_real_unix_sockets() {
         );
         assert_eq!(sys_props.tracking_properties.position_tracking, xr::TRUE);
 
+        let mut chained = xr::SystemHandTrackingPropertiesEXT {
+            ty: xr::SystemHandTrackingPropertiesEXT::TYPE,
+            next: ptr::null_mut(),
+            supports_hand_tracking: xr::FALSE,
+        };
+        sys_props.next = ptr::addr_of_mut!(chained).cast();
+        assert_eq!(
+            get_sys_props(instance, system_id, &mut sys_props),
+            xr::Result::SUCCESS
+        );
+        sys_props.next = ptr::null_mut();
+
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let instance_raw = instance.into_raw();
+                let system_raw = system_id.into_raw();
+                thread::spawn(move || {
+                    let mut props = xr::SystemProperties {
+                        ty: xr::SystemProperties::TYPE,
+                        next: ptr::null_mut(),
+                        system_id: xr::SystemId::NULL,
+                        vendor_id: 0,
+                        system_name: [0; xr::MAX_SYSTEM_NAME_SIZE],
+                        graphics_properties: xr::SystemGraphicsProperties {
+                            max_swapchain_image_width: 0,
+                            max_swapchain_image_height: 0,
+                            max_layer_count: 0,
+                        },
+                        tracking_properties: xr::SystemTrackingProperties {
+                            orientation_tracking: xr::FALSE,
+                            position_tracking: xr::FALSE,
+                        },
+                    };
+                    (0..2000).all(|_| {
+                        get_sys_props(
+                            xr::Instance::from_raw(instance_raw),
+                            xr::SystemId::from_raw(system_raw),
+                            &mut props,
+                        ) == xr::Result::SUCCESS
+                    })
+                })
+            })
+            .collect();
+        for worker in workers {
+            assert!(worker.join().expect("worker panicked"));
+        }
+
         // 3. Create Session -> connects live IPC workers to mock pose.sock + frame.sock.
         let session_ci = xr::SessionCreateInfo {
             ty: xr::SessionCreateInfo::TYPE,
