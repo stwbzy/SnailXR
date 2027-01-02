@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Väljumiseks hoia L3 + R3. Pöial puhkab: D-pad ja Start.";
     GamepadModeOffTitle => "Mängupuldi režiim väljas";
     GamepadModeOffBody => "Puldid on tagasi VR-režiimis.";
+    TenBitColor => "10-bitine värv";
+    TenBitOffSub => "Sujuvamad üleminekud";
+    TenBitActive => "Aktiivne: 10-bitine video";
+    TenBitInactive => "Mõjuta: endiselt 8 bitti";
+    ArpaTenBitHelp => "Vähem vööte taevas, udus ja tumedatel aladel. Vajab HEVC-d või AV1-t.";
+    ArpaPageControllers => "Puldid";
+    ArpaTour => "Pultide juhend";
+    ArpaTourSub => "7 funktsiooni, 1 minut";
+    ArpaTourHelp => "Näitab iga liigutust järele tegemiseks. A jätab selle vahele.";
+    ArpaTourStart => "Alusta";
+    ArpaPicoCalibrate => "Kalibreeri jälgijad";
+    ArpaPicoCalibrateAction => "Ava";
+    ArpaPicoCalibrateSub => "Avab PICO kalibreerimise";
+    ArpaPicoCalibrateHelp => "PICO mõõdab sind Motion Trackersiga uuesti. Seejärel tule siia tagasi.";
+    ArpaPicoWaiting => "Keha veel pole. Pane PICO Motion Trackers peale ja kalibreeri, või vali «Hinnang».";
+    ArpaZenMode => "Zen-režiim";
+    ArpaZenSub => "Parema kangi puudutus";
+    ArpaZenHelp => "Avab zen-režiimi parema kangi vajutusega. Lülita välja, kui mängud seda klõpsu kasutavad.";
 }

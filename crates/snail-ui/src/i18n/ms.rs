@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Tahan L3 + R3 untuk keluar. Ibu jari berehat: D-pad dan Start.";
     GamepadModeOffTitle => "Mod pad permainan mati";
     GamepadModeOffBody => "Alat kawalan kembali ke mod VR.";
+    TenBitColor => "Warna 10-bit";
+    TenBitOffSub => "Gradien lebih licin";
+    TenBitActive => "Aktif: video 10-bit";
+    TenBitInactive => "Tiada kesan: masih 8 bit";
+    ArpaTenBitHelp => "Kurang jalur di langit, kabus dan bahagian gelap. Perlukan HEVC atau AV1.";
+    ArpaPageControllers => "Pengawal";
+    ArpaTour => "Panduan pengawal";
+    ArpaTourSub => "7 fungsi, 1 minit";
+    ArpaTourHelp => "Menunjukkan setiap gerak untuk anda ulangi. A melangkaunya.";
+    ArpaTourStart => "Mula";
+    ArpaPicoCalibrate => "Kalibrasi penjejak";
+    ArpaPicoCalibrateAction => "Buka";
+    ArpaPicoCalibrateSub => "Membuka kalibrasi PICO";
+    ArpaPicoCalibrateHelp => "PICO mengukur anda semula dengan Motion Trackers dipasang. Kemudian kembali ke sini.";
+    ArpaPicoWaiting => "Belum ada badan. Pakai dan kalibrasi PICO Motion Trackers, atau guna «Anggaran».";
+    ArpaZenMode => "Mod zen";
+    ArpaZenSub => "Ketik kayu kanan untuk masuk";
+    ArpaZenHelp => "Masuk mod zen dengan satu ketikan kayu kanan. Matikan jika permainan guna klik kayu kanan.";
 }

@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Hold L3 + R3 for å avslutte. Tommel i hvile: D-pad og Start.";
     GamepadModeOffTitle => "Gamepad-modus av";
     GamepadModeOffBody => "Kontrollerne er tilbake i VR-modus.";
+    TenBitColor => "10-bits farge";
+    TenBitOffSub => "Jevnere overganger";
+    TenBitActive => "Aktiv: 10-bits video";
+    TenBitInactive => "Ingen effekt: fortsatt 8 bit";
+    ArpaTenBitHelp => "Færre bånd i himmel, tåke og mørke områder. Krever HEVC eller AV1.";
+    ArpaPageControllers => "Kontrollere";
+    ArpaTour => "Kontrollerguide";
+    ArpaTourSub => "7 funksjoner, 1 minutt";
+    ArpaTourHelp => "Viser hver bevegelse så du kan gjenta den. A hopper over.";
+    ArpaTourStart => "Start";
+    ArpaPicoCalibrate => "Kalibrer trackere";
+    ArpaPicoCalibrateAction => "Åpne";
+    ArpaPicoCalibrateSub => "Åpner PICO-kalibrering";
+    ArpaPicoCalibrateHelp => "PICO måler deg på nytt med Motion Trackers på. Kom så tilbake hit.";
+    ArpaPicoWaiting => "Ingen kropp ennå. Ta på og kalibrer PICO Motion Trackers, eller bruk «Anslått».";
+    ArpaZenMode => "Zen-modus";
+    ArpaZenSub => "Trykk høyre spak for å åpne";
+    ArpaZenHelp => "Åpner zen-modus med et trykk på høyre spak. Slå av hvis spill bruker høyre spak-klikk.";
 }

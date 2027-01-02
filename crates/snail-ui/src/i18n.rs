@@ -1360,12 +1360,13 @@ mod tests {
     #[test]
     fn every_language_is_translated_whole_and_keeps_the_gaps() {
         // Names, the same in every language.
-        const SAME: [TextId; 9] = [
+        const SAME: [TextId; 10] = [
             TextId::PresetUltra,
             TextId::AutoDrs,
             TextId::TrackingSlimeVr,
             TextId::TrackingStandable,
             TextId::TrackingMeta,
+            TextId::TrackingPico,
             TextId::ClipFolder,
             TextId::VramLabel,
             TextId::ArpaPageObs,

@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Przytrzymaj L3 + R3, aby wyjść. Kciuk w spoczynku: krzyżak i Start.";
     GamepadModeOffTitle => "Tryb gamepada wyłączony";
     GamepadModeOffBody => "Kontrolery wróciły do trybu VR.";
+    TenBitColor => "Kolor 10-bitowy";
+    TenBitOffSub => "Płynniejsze przejścia";
+    TenBitActive => "Aktywne: wideo 10-bit";
+    TenBitInactive => "Bez efektu: nadal 8 bitów";
+    ArpaTenBitHelp => "Mniej pasów na niebie, we mgle i w cieniach. Wymaga HEVC lub AV1.";
+    ArpaPageControllers => "Kontrolery";
+    ArpaTour => "Przewodnik kontrolerów";
+    ArpaTourSub => "7 funkcji, 1 minuta";
+    ArpaTourHelp => "Pokazuje każdy gest do powtórzenia. A go pomija.";
+    ArpaTourStart => "Start";
+    ArpaPicoCalibrate => "Kalibruj trackery";
+    ArpaPicoCalibrateAction => "Otwórz";
+    ArpaPicoCalibrateSub => "Otwiera kalibrację PICO";
+    ArpaPicoCalibrateHelp => "PICO ponownie cię zmierzy z założonymi Motion Trackers. Potem wróć tutaj.";
+    ArpaPicoWaiting => "Brak ciała. Załóż i skalibruj PICO Motion Trackers albo użyj «Szacowane».";
+    ArpaZenMode => "Tryb zen";
+    ArpaZenSub => "Klik prawego drążka";
+    ArpaZenHelp => "Włącza tryb zen jednym kliknięciem prawego drążka. Wyłącz, jeśli gry używają tego kliknięcia.";
 }

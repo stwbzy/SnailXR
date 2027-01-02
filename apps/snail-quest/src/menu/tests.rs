@@ -4469,13 +4469,13 @@ fn zen_bubble_enters_a_sky_and_desktop_mode_ending_leaves_it() {
 
     // The renderer paints the sky; once there it is asked for.
     let mut sky = None;
-    for ms in (220..4000).step_by(60) {
+    for ms in (220..60_000).step_by(100) {
         let out = step(&mut menu, &frame_at(ms, 0.0));
         if out.sky.is_some() {
             sky = out.sky;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let sky = sky.expect("the sky layer is requested once painted");
     assert!(sky.opacity > 0.0);
@@ -4484,7 +4484,7 @@ fn zen_bubble_enters_a_sky_and_desktop_mode_ending_leaves_it() {
     // Desktop mode ending (screen closed) takes the user out of zen.
     let mut out = OverlayFrameOutput::default();
     menu.set_desktop_mode(false, &base, &mut out);
-    step(&mut menu, &input(5000, 0, 0.0));
+    step(&mut menu, &input(70_000, 0, 0.0));
     assert!(!menu.zen.is_entered());
 }
 

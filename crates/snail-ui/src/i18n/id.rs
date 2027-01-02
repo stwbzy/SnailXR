@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Tahan L3 + R3 untuk keluar. Jempol diam: D-pad dan Start.";
     GamepadModeOffTitle => "Mode gamepad mati";
     GamepadModeOffBody => "Kontroler kembali ke mode VR.";
+    TenBitColor => "Warna 10-bit";
+    TenBitOffSub => "Gradasi lebih halus";
+    TenBitActive => "Aktif: video 10-bit";
+    TenBitInactive => "Tidak berpengaruh: tetap 8 bit";
+    ArpaTenBitHelp => "Lebih sedikit garis di langit, kabut, dan area gelap. Perlu HEVC atau AV1.";
+    ArpaPageControllers => "Pengontrol";
+    ArpaTour => "Panduan pengontrol";
+    ArpaTourSub => "7 fungsi, 1 menit";
+    ArpaTourHelp => "Menampilkan tiap gerakan untuk kamu ulangi. A melewati.";
+    ArpaTourStart => "Mulai";
+    ArpaPicoCalibrate => "Kalibrasi tracker";
+    ArpaPicoCalibrateAction => "Buka";
+    ArpaPicoCalibrateSub => "Membuka kalibrasi PICO";
+    ArpaPicoCalibrateHelp => "PICO mengukurmu lagi dengan Motion Trackers terpasang. Lalu kembali ke sini.";
+    ArpaPicoWaiting => "Belum ada tubuh. Pasang dan kalibrasi PICO Motion Trackers, atau pakai «Perkiraan».";
+    ArpaZenMode => "Mode zen";
+    ArpaZenSub => "Tekan stik kanan untuk masuk";
+    ArpaZenHelp => "Masuk mode zen dengan sekali tekan stik kanan. Matikan jika game memakai klik stik kanan.";
 }

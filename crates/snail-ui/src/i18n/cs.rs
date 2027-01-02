@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Podrž L3 + R3 pro ukončení. Palec v klidu: D-pad a Start.";
     GamepadModeOffTitle => "Režim gamepadu vypnut";
     GamepadModeOffBody => "Ovladače se vrátily do režimu VR.";
+    TenBitColor => "10bitové barvy";
+    TenBitOffSub => "Plynulejší přechody";
+    TenBitActive => "Aktivní: 10bitové video";
+    TenBitInactive => "Bez účinku: stále 8 bitů";
+    ArpaTenBitHelp => "Méně pruhů v obloze, mlze a tmavých plochách. Vyžaduje HEVC nebo AV1.";
+    ArpaPageControllers => "Ovladače";
+    ArpaTour => "Průvodce ovladači";
+    ArpaTourSub => "7 funkcí, 1 minuta";
+    ArpaTourHelp => "Ukáže každé gesto k zopakování. A ho přeskočí.";
+    ArpaTourStart => "Spustit";
+    ArpaPicoCalibrate => "Kalibrovat trackery";
+    ArpaPicoCalibrateAction => "Otevřít";
+    ArpaPicoCalibrateSub => "Otevře kalibraci PICO";
+    ArpaPicoCalibrateHelp => "PICO tě znovu změří s nasazenými Motion Trackers. Pak se vrať sem.";
+    ArpaPicoWaiting => "Zatím žádné tělo. Nasaď a zkalibruj PICO Motion Trackers, nebo zvol «Odhad».";
+    ArpaZenMode => "Režim zen";
+    ArpaZenSub => "Klepnutím na pravou páčku";
+    ArpaZenHelp => "Zapne režim zen klepnutím na pravou páčku. Vypni, pokud hry tento klik používají.";
 }

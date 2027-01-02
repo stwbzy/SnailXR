@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Çıkmak için L3 + R3'ü basılı tut. Başparmak dinlenirken: D-pad ve Start.";
     GamepadModeOffTitle => "Oyun kolu modu kapalı";
     GamepadModeOffBody => "Kumandalar VR moduna döndü.";
+    TenBitColor => "10 bit renk";
+    TenBitOffSub => "Daha yumuşak geçişler";
+    TenBitActive => "Etkin: 10 bit video";
+    TenBitInactive => "Etkisiz: hâlâ 8 bit";
+    ArpaTenBitHelp => "Gökyüzü, sis ve karanlık alanlarda daha az şerit. HEVC veya AV1 gerekir.";
+    ArpaPageControllers => "Kumandalar";
+    ArpaTour => "Kumanda rehberi";
+    ArpaTourSub => "7 işlev, 1 dakika";
+    ArpaTourHelp => "Tekrarlaman için her hareketi gösterir. A ile atlanır.";
+    ArpaTourStart => "Başla";
+    ArpaPicoCalibrate => "İzleyicileri kalibre et";
+    ArpaPicoCalibrateAction => "Aç";
+    ArpaPicoCalibrateSub => "PICO kalibrasyonunu açar";
+    ArpaPicoCalibrateHelp => "PICO seni Motion Trackers takılıyken yeniden ölçer. Sonra buraya dön.";
+    ArpaPicoWaiting => "Henüz gövde yok. PICO Motion Trackers takıp kalibre et veya «Tahmini» kullan.";
+    ArpaZenMode => "Zen modu";
+    ArpaZenSub => "Sağ çubuğa dokunarak aç";
+    ArpaZenHelp => "Sağ çubuğa tek dokunuşla zen modunu açar. Oyunlar bu tıklamayı kullanıyorsa kapat.";
 }

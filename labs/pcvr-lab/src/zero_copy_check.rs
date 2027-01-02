@@ -19,7 +19,8 @@ use snail_gpu::{
     ResampleQuality, ZeroCopyVideoSession,
 };
 use snail_local_ipc::{
-    FrameIpcClient, HapticPulseCmd, PoseCursor, PoseReplyState, PoseV2Client, SubmitEyeMsg,
+    FrameIpcClient, FrameServerMessage, HapticPulseCmd, PoseCursor, PoseReplyState, PoseV2Client,
+    SubmitEyeMsg,
 };
 use snail_protocol::{
     decode_message, encode_message, CapabilityFlags, ClientHello, ClockSyncComplete,
@@ -631,10 +632,13 @@ fn stage_b_server_dynamic_loopback(render_node: &Path) -> Result<(u64, u32, usiz
             _ => 0,
         };
         while !done_vr.load(Ordering::Acquire) {
-            while let Some(fb) = frame_client
-                .try_recv_feedback()
-                .map_err(|e| format!("try_recv_feedback: {e}"))?
+            while let Some(msg) = frame_client
+                .try_recv_server_message()
+                .map_err(|e| format!("try_recv_server_message: {e}"))?
             {
+                let FrameServerMessage::Feedback(fb) = msg else {
+                    continue;
+                };
                 feedback_count += 1;
                 latest_feedback_rev = fb.config_revision;
                 let expected = PHASES.get((fb.config_revision.saturating_sub(1)) as usize);

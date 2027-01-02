@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Kad išeitum, laikyk L3 + R3. Nykštys ramybėje: D-pad ir Start.";
     GamepadModeOffTitle => "Žaidimų pulto režimas išjungtas";
     GamepadModeOffBody => "Valdikliai grįžo į VR režimą.";
+    TenBitColor => "10 bitų spalva";
+    TenBitOffSub => "Sklandesni perėjimai";
+    TenBitActive => "Aktyvu: 10 bitų vaizdas";
+    TenBitInactive => "Be poveikio: vis dar 8 bitai";
+    ArpaTenBitHelp => "Mažiau juostų danguje, rūke ir tamsiose vietose. Reikia HEVC arba AV1.";
+    ArpaPageControllers => "Valdikliai";
+    ArpaTour => "Valdiklių gidas";
+    ArpaTourSub => "7 funkcijos, 1 minutė";
+    ArpaTourHelp => "Parodo kiekvieną gestą, kad pakartotum. A jį praleidžia.";
+    ArpaTourStart => "Pradėti";
+    ArpaPicoCalibrate => "Kalibruoti sekiklius";
+    ArpaPicoCalibrateAction => "Atverti";
+    ArpaPicoCalibrateSub => "Atveria PICO kalibravimą";
+    ArpaPicoCalibrateHelp => "PICO vėl tave išmatuoja su uždėtais Motion Trackers. Tada grįžk čia.";
+    ArpaPicoWaiting => "Kūno dar nėra. Užsidėk ir sukalibruok PICO Motion Trackers arba naudok «Apytikris».";
+    ArpaZenMode => "Zen režimas";
+    ArpaZenSub => "Dešinės svirtelės paspaudimas";
+    ArpaZenHelp => "Įjungia zen režimą vienu dešinės svirtelės paspaudimu. Išjunk, jei žaidimai naudoja šį paspaudimą.";
 }

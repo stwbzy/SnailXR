@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "按住 L3 + R3 退出。拇指放在托板上：方向鍵和 Start。";
     GamepadModeOffTitle => "遊戲手把模式已關閉";
     GamepadModeOffBody => "控制器已恢復 VR 模式。";
+    TenBitColor => "10 位元色彩";
+    TenBitOffSub => "更平滑的漸層";
+    TenBitActive => "已啟用：10 位元視訊";
+    TenBitInactive => "未生效：仍為 8 位元";
+    ArpaTenBitHelp => "減少天空、霧氣與暗部的色帶。需要 HEVC 或 AV1。";
+    ArpaPageControllers => "控制器";
+    ArpaTour => "控制器指南";
+    ArpaTourSub => "7 項功能，1 分鐘";
+    ArpaTourHelp => "示範每個手勢讓你跟著做。按 A 略過。";
+    ArpaTourStart => "開始";
+    ArpaPicoCalibrate => "校準追蹤器";
+    ArpaPicoCalibrateAction => "開啟";
+    ArpaPicoCalibrateSub => "開啟 PICO 校準";
+    ArpaPicoCalibrateHelp => "戴上 Motion Trackers 讓 PICO 重新測量，然後回到這裡。";
+    ArpaPicoWaiting => "尚未偵測到身體。請戴上並校準 PICO Motion Trackers，或改用「估算」。";
+    ArpaZenMode => "禪模式";
+    ArpaZenSub => "輕按右搖桿進入";
+    ArpaZenHelp => "輕按一下右搖桿即可進入禪模式。若遊戲使用右搖桿點擊，請關閉。";
 }

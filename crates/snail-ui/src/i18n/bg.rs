@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Задръж L3 + R3 за изход. Палец в покой: D-pad и Start.";
     GamepadModeOffTitle => "Режим геймпад изключен";
     GamepadModeOffBody => "Контролерите се върнаха в режим VR.";
+    TenBitColor => "10-битов цвят";
+    TenBitOffSub => "По-плавни преливания";
+    TenBitActive => "Активно: 10-битово видео";
+    TenBitInactive => "Без ефект: все още 8 бита";
+    ArpaTenBitHelp => "По-малко ленти в небе, мъгла и тъмни зони. Изисква HEVC или AV1.";
+    ArpaPageControllers => "Контролери";
+    ArpaTour => "Водач за контролери";
+    ArpaTourSub => "7 функции, 1 минута";
+    ArpaTourHelp => "Показва всеки жест, за да го повториш. A го пропуска.";
+    ArpaTourStart => "Старт";
+    ArpaPicoCalibrate => "Калибрирай тракери";
+    ArpaPicoCalibrateAction => "Отвори";
+    ArpaPicoCalibrateSub => "Отваря калибрацията на PICO";
+    ArpaPicoCalibrateHelp => "PICO те измерва отново с поставени Motion Trackers. После се върни тук.";
+    ArpaPicoWaiting => "Още няма тяло. Сложи и калибрирай PICO Motion Trackers или избери «Изчислено».";
+    ArpaZenMode => "Дзен режим";
+    ArpaZenSub => "Докосни десния стик за вход";
+    ArpaZenHelp => "Влиза в дзен режим с едно натискане на десния стик. Изключи, ако игрите ползват този клик.";
 }

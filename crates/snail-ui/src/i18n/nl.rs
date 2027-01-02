@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Houd L3 + R3 vast om te stoppen. Duim in rust: D-pad en Start.";
     GamepadModeOffTitle => "Gamepadmodus uit";
     GamepadModeOffBody => "De controllers zijn terug in VR-modus.";
+    TenBitColor => "10-bits kleur";
+    TenBitOffSub => "Vloeiendere overgangen";
+    TenBitActive => "Actief: 10-bits video";
+    TenBitInactive => "Geen effect: nog 8 bit";
+    ArpaTenBitHelp => "Minder banden in lucht, mist en donkere delen. Vereist HEVC of AV1.";
+    ArpaPageControllers => "Controllers";
+    ArpaTour => "Controllergids";
+    ArpaTourSub => "7 functies, 1 minuut";
+    ArpaTourHelp => "Toont elk gebaar om na te doen. A slaat het over.";
+    ArpaTourStart => "Start";
+    ArpaPicoCalibrate => "Trackers kalibreren";
+    ArpaPicoCalibrateAction => "Openen";
+    ArpaPicoCalibrateSub => "Opent de PICO-kalibratie";
+    ArpaPicoCalibrateHelp => "PICO meet je opnieuw met je Motion Trackers om. Kom daarna hier terug.";
+    ArpaPicoWaiting => "Nog geen lichaam. Doe je PICO Motion Trackers om en kalibreer ze, of gebruik «Geschat».";
+    ArpaZenMode => "Zen-modus";
+    ArpaZenSub => "Tik op rechterstick";
+    ArpaZenHelp => "Opent de zen-modus met een tik op de rechterstick. Zet uit als games die klik gebruiken.";
 }

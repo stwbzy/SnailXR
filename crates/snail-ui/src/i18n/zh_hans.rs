@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "按住 L3 + R3 退出。拇指放在托板上：方向键和 Start。";
     GamepadModeOffTitle => "手柄模式已关闭";
     GamepadModeOffBody => "控制器已恢复 VR 模式。";
+    TenBitColor => "10 位色彩";
+    TenBitOffSub => "更平滑的渐变";
+    TenBitActive => "已启用：10 位视频";
+    TenBitInactive => "未生效：仍为 8 位";
+    ArpaTenBitHelp => "减少天空、雾气和暗部的色带。需要 HEVC 或 AV1。";
+    ArpaPageControllers => "手柄";
+    ArpaTour => "手柄指南";
+    ArpaTourSub => "7 项功能，1 分钟";
+    ArpaTourHelp => "演示每个手势供你跟着做。按 A 跳过。";
+    ArpaTourStart => "开始";
+    ArpaPicoCalibrate => "校准追踪器";
+    ArpaPicoCalibrateAction => "打开";
+    ArpaPicoCalibrateSub => "打开 PICO 校准";
+    ArpaPicoCalibrateHelp => "佩戴 Motion Trackers 让 PICO 重新测量，然后回到这里。";
+    ArpaPicoWaiting => "尚未检测到身体。请佩戴并校准 PICO Motion Trackers，或改用「估算」。";
+    ArpaZenMode => "禅模式";
+    ArpaZenSub => "轻按右摇杆进入";
+    ArpaZenHelp => "轻按一下右摇杆即可进入禅模式。若游戏用到右摇杆点击，请关闭。";
 }

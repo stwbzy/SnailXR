@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Удерживайте L3 + R3 для выхода. Палец в покое: D-pad и Start.";
     GamepadModeOffTitle => "Режим геймпада выключен";
     GamepadModeOffBody => "Контроллеры вернулись в режим VR.";
+    TenBitColor => "10-битный цвет";
+    TenBitOffSub => "Плавнее переходы";
+    TenBitActive => "Активно: 10-битное видео";
+    TenBitInactive => "Без эффекта: всё ещё 8 бит";
+    ArpaTenBitHelp => "Меньше полос в небе, тумане и тенях. Нужен HEVC или AV1.";
+    ArpaPageControllers => "Пульты";
+    ArpaTour => "Гид по контроллерам";
+    ArpaTourSub => "7 функций, 1 минута";
+    ArpaTourHelp => "Показывает каждый жест, чтобы повторить. A пропускает.";
+    ArpaTourStart => "Начать";
+    ArpaPicoCalibrate => "Калибровка трекеров";
+    ArpaPicoCalibrateAction => "Открыть";
+    ArpaPicoCalibrateSub => "Открывает калибровку PICO";
+    ArpaPicoCalibrateHelp => "PICO снова измерит вас с надетыми Motion Trackers. Затем вернитесь сюда.";
+    ArpaPicoWaiting => "Тела пока нет. Наденьте и откалибруйте PICO Motion Trackers или выберите «Расчётный».";
+    ArpaZenMode => "Режим дзен";
+    ArpaZenSub => "Нажатие правого стика";
+    ArpaZenHelp => "Включает режим дзен нажатием правого стика. Отключите, если игры используют это нажатие.";
 }

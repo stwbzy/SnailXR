@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Ține L3 + R3 ca să ieși. Degetul în repaus: D-pad și Start.";
     GamepadModeOffTitle => "Mod gamepad oprit";
     GamepadModeOffBody => "Controlerele au revenit la modul VR.";
+    TenBitColor => "Culoare 10 biți";
+    TenBitOffSub => "Tranziții mai fine";
+    TenBitActive => "Activ: video pe 10 biți";
+    TenBitInactive => "Fără efect: rămâne pe 8 biți";
+    ArpaTenBitHelp => "Mai puține benzi în cer, ceață și zone întunecate. Necesită HEVC sau AV1.";
+    ArpaPageControllers => "Controlere";
+    ArpaTour => "Ghid controlere";
+    ArpaTourSub => "7 funcții, 1 minut";
+    ArpaTourHelp => "Arată fiecare gest ca să-l repeți. A îl sare.";
+    ArpaTourStart => "Începe";
+    ArpaPicoCalibrate => "Calibrează trackerele";
+    ArpaPicoCalibrateAction => "Deschide";
+    ArpaPicoCalibrateSub => "Deschide calibrarea PICO";
+    ArpaPicoCalibrateHelp => "PICO te măsoară din nou cu Motion Trackers puse. Apoi revino aici.";
+    ArpaPicoWaiting => "Niciun corp încă. Pune și calibrează PICO Motion Trackers sau folosește «Estimat».";
+    ArpaZenMode => "Mod zen";
+    ArpaZenSub => "Apăsare pe stick-ul drept";
+    ArpaZenHelp => "Deschide modul zen cu o apăsare pe stick-ul drept. Oprește dacă jocurile folosesc acest clic.";
 }

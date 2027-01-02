@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "L3+R3の長押しで終了。親指を置いた状態：十字キーとStart。";
     GamepadModeOffTitle => "ゲームパッドモード オフ";
     GamepadModeOffBody => "コントローラーがVRモードに戻りました。";
+    TenBitColor => "10ビットカラー";
+    TenBitOffSub => "滑らかなグラデーション";
+    TenBitActive => "有効: 10ビット映像";
+    TenBitInactive => "効果なし: 8ビットのまま";
+    ArpaTenBitHelp => "空や霧、暗い部分の帯を減らします。HEVCまたはAV1が必要です。";
+    ArpaPageControllers => "操作";
+    ArpaTour => "操作ガイド";
+    ArpaTourSub => "7つの機能・1分";
+    ArpaTourHelp => "各操作を表示するのでまねしてください。Aでスキップします。";
+    ArpaTourStart => "開始";
+    ArpaPicoCalibrate => "トラッカーを校正";
+    ArpaPicoCalibrateAction => "開く";
+    ArpaPicoCalibrateSub => "PICOの校正を開きます";
+    ArpaPicoCalibrateHelp => "Motion Trackersを装着したままPICOで再計測し、ここに戻ってください。";
+    ArpaPicoWaiting => "体がまだありません。PICO Motion Trackersを装着して校正するか、「推定」を使ってください。";
+    ArpaZenMode => "禅モード";
+    ArpaZenSub => "右スティック押下で切替";
+    ArpaZenHelp => "右スティックの単押しで禅モードに入ります。ゲームで使う場合はオフにしてください。";
 }

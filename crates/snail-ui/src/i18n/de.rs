@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "L3 + R3 halten zum Beenden. Daumen aufgelegt: Steuerkreuz und Start.";
     GamepadModeOffTitle => "Gamepad-Modus aus";
     GamepadModeOffBody => "Die Controller sind wieder im VR-Modus.";
+    TenBitColor => "10-Bit-Farbe";
+    TenBitOffSub => "Feinere Verläufe";
+    TenBitActive => "Aktiv: 10-Bit-Video";
+    TenBitInactive => "Ohne Wirkung: weiter 8 Bit";
+    ArpaTenBitHelp => "Weniger Streifen in Himmel, Nebel und dunklen Bereichen. Braucht HEVC oder AV1.";
+    ArpaPageControllers => "Controller";
+    ArpaTour => "Controller-Hilfe";
+    ArpaTourSub => "7 Funktionen, 1 Minute";
+    ArpaTourHelp => "Zeigt jede Geste zum Nachmachen. A überspringt sie.";
+    ArpaTourStart => "Start";
+    ArpaPicoCalibrate => "Tracker kalibrieren";
+    ArpaPicoCalibrateAction => "Öffnen";
+    ArpaPicoCalibrateSub => "Öffnet die PICO-Kalibrierung";
+    ArpaPicoCalibrateHelp => "PICO vermisst dich mit angelegten Motion Trackers neu. Komm danach hierher zurück.";
+    ArpaPicoWaiting => "Noch kein Körper. Lege deine PICO Motion Trackers an und kalibriere sie, oder nutze «Geschätzt».";
+    ArpaZenMode => "Zen-Modus";
+    ArpaZenSub => "Rechter Stick zum Starten";
+    ArpaZenHelp => "Startet den Zen-Modus per Druck auf den rechten Stick. Aus, wenn Spiele diesen Klick nutzen.";
 }

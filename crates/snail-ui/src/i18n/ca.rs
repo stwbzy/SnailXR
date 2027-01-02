@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Mantén L3 + R3 per sortir. Polze en repòs: creueta i Start.";
     GamepadModeOffTitle => "Mode de comandament desactivat";
     GamepadModeOffBody => "Els comandaments han tornat al mode VR.";
+    TenBitColor => "Color de 10 bits";
+    TenBitOffSub => "Degradats més suaus";
+    TenBitActive => "Actiu: vídeo de 10 bits";
+    TenBitInactive => "Sense efecte: segueix en 8 bits";
+    ArpaTenBitHelp => "Menys bandes en cels, boira i zones fosques. Cal HEVC o AV1.";
+    ArpaPageControllers => "Controls";
+    ArpaTour => "Guia de comandaments";
+    ArpaTourSub => "7 funcions, 1 minut";
+    ArpaTourHelp => "Mostra cada gest perquè el repeteixis. A l'omet.";
+    ArpaTourStart => "Començar";
+    ArpaPicoCalibrate => "Calibrar els trackers";
+    ArpaPicoCalibrateAction => "Obrir";
+    ArpaPicoCalibrateSub => "Obre la calibració de PICO";
+    ArpaPicoCalibrateHelp => "PICO et torna a mesurar amb els seus Motion Trackers posats. Després torna aquí.";
+    ArpaPicoWaiting => "Encara no hi ha cos. Posa't i calibra els PICO Motion Trackers, o usa «Estimat».";
+    ArpaZenMode => "Mode zen";
+    ArpaZenSub => "Toc al stick dret per entrar";
+    ArpaZenHelp => "Permet entrar al mode zen amb un toc al stick dret. Desactiva-ho si els jocs fan servir aquest clic.";
 }

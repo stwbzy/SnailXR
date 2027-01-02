@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Giữ L3 + R3 để thoát. Ngón cái để yên: D-pad và Start.";
     GamepadModeOffTitle => "Đã tắt chế độ tay cầm chơi game";
     GamepadModeOffBody => "Tay cầm đã trở lại chế độ VR.";
+    TenBitColor => "Màu 10-bit";
+    TenBitOffSub => "Chuyển màu mượt hơn";
+    TenBitActive => "Đang bật: video 10-bit";
+    TenBitInactive => "Chưa tác dụng: vẫn 8-bit";
+    ArpaTenBitHelp => "Giảm dải màu ở bầu trời, sương mù và vùng tối. Cần HEVC hoặc AV1.";
+    ArpaPageControllers => "Tay cầm";
+    ArpaTour => "Hướng dẫn tay cầm";
+    ArpaTourSub => "7 chức năng, 1 phút";
+    ArpaTourHelp => "Hiển thị từng thao tác để bạn làm theo. Nhấn A để bỏ qua.";
+    ArpaTourStart => "Bắt đầu";
+    ArpaPicoCalibrate => "Hiệu chuẩn tracker";
+    ArpaPicoCalibrateAction => "Mở";
+    ArpaPicoCalibrateSub => "Mở hiệu chuẩn của PICO";
+    ArpaPicoCalibrateHelp => "PICO đo lại khi bạn đeo Motion Trackers. Sau đó quay lại đây.";
+    ArpaPicoWaiting => "Chưa có cơ thể. Hãy đeo và hiệu chuẩn PICO Motion Trackers, hoặc dùng «Ước tính».";
+    ArpaZenMode => "Chế độ zen";
+    ArpaZenSub => "Nhấn cần phải để vào";
+    ArpaZenHelp => "Vào chế độ zen bằng một lần nhấn cần phải. Tắt nếu game dùng nút nhấn cần phải.";
 }

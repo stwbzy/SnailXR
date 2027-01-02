@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Maintenez L3 + R3 pour quitter. Pouce au repos : croix et Start.";
     GamepadModeOffTitle => "Mode manette désactivé";
     GamepadModeOffBody => "Les manettes sont revenues en mode VR.";
+    TenBitColor => "Couleur 10 bits";
+    TenBitOffSub => "Dégradés plus fluides";
+    TenBitActive => "Actif : vidéo 10 bits";
+    TenBitInactive => "Sans effet : reste en 8 bits";
+    ArpaTenBitHelp => "Moins de bandes dans le ciel, le brouillard et les zones sombres. Nécessite HEVC ou AV1.";
+    ArpaPageControllers => "Manettes";
+    ArpaTour => "Guide des manettes";
+    ArpaTourSub => "7 fonctions, 1 minute";
+    ArpaTourHelp => "Montre chaque geste à reproduire. A passe à la suite.";
+    ArpaTourStart => "Commencer";
+    ArpaPicoCalibrate => "Calibrer les trackers";
+    ArpaPicoCalibrateAction => "Ouvrir";
+    ArpaPicoCalibrateSub => "Ouvre le calibrage PICO";
+    ArpaPicoCalibrateHelp => "PICO vous mesure à nouveau avec ses Motion Trackers. Revenez ici ensuite.";
+    ArpaPicoWaiting => "Pas encore de corps. Mettez et calibrez vos PICO Motion Trackers, ou utilisez « Estimé ».";
+    ArpaZenMode => "Mode zen";
+    ArpaZenSub => "Clic du stick droit";
+    ArpaZenHelp => "Active le mode zen d'un clic sur le stick droit. Désactivez-le si vos jeux utilisent ce clic.";
 }

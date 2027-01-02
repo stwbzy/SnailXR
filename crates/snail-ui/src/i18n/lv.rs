@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Turi L3 + R3, lai izietu. Īkšķis miera stāvoklī: D-pad un Start.";
     GamepadModeOffTitle => "Spēļu pults režīms izslēgts";
     GamepadModeOffBody => "Kontrolieri atgriezās VR režīmā.";
+    TenBitColor => "10 bitu krāsa";
+    TenBitOffSub => "Gludākas pārejas";
+    TenBitActive => "Aktīvs: 10 bitu video";
+    TenBitInactive => "Bez efekta: joprojām 8 biti";
+    ArpaTenBitHelp => "Mazāk joslu debesīs, miglā un tumšās vietās. Nepieciešams HEVC vai AV1.";
+    ArpaPageControllers => "Kontrolieri";
+    ArpaTour => "Kontrolieru ceļvedis";
+    ArpaTourSub => "7 funkcijas, 1 minūte";
+    ArpaTourHelp => "Parāda katru žestu atkārtošanai. A to izlaiž.";
+    ArpaTourStart => "Sākt";
+    ArpaPicoCalibrate => "Kalibrēt sekotājus";
+    ArpaPicoCalibrateAction => "Atvērt";
+    ArpaPicoCalibrateSub => "Atver PICO kalibrēšanu";
+    ArpaPicoCalibrateHelp => "PICO tevi vēlreiz izmēra ar uzliktiem Motion Trackers. Pēc tam atgriezies šeit.";
+    ArpaPicoWaiting => "Ķermeņa vēl nav. Uzliec un kalibrē PICO Motion Trackers vai izmanto «Aprēķins».";
+    ArpaZenMode => "Zen režīms";
+    ArpaZenSub => "Labās sviras pieskāriens";
+    ArpaZenHelp => "Ieslēdz zen režīmu ar vienu labās sviras klikšķi. Izslēdz, ja spēles izmanto šo klikšķi.";
 }

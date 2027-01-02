@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Kilépéshez tartsd nyomva: L3 + R3. Nyugvó hüvelykujj: D-pad és Start.";
     GamepadModeOffTitle => "Gamepad mód ki";
     GamepadModeOffBody => "A kontrollerek visszatértek VR módba.";
+    TenBitColor => "10 bites szín";
+    TenBitOffSub => "Simább átmenetek";
+    TenBitActive => "Aktív: 10 bites videó";
+    TenBitInactive => "Nincs hatás: marad 8 bit";
+    ArpaTenBitHelp => "Kevesebb sávosodás az égen, ködben és sötét részeken. HEVC vagy AV1 kell hozzá.";
+    ArpaPageControllers => "Kontrollerek";
+    ArpaTour => "Kontroller útmutató";
+    ArpaTourSub => "7 funkció, 1 perc";
+    ArpaTourHelp => "Megmutat minden mozdulatot, hogy megismételd. Az A átugorja.";
+    ArpaTourStart => "Indítás";
+    ArpaPicoCalibrate => "Trackerek kalibrálása";
+    ArpaPicoCalibrateAction => "Megnyitás";
+    ArpaPicoCalibrateSub => "Megnyitja a PICO kalibrálást";
+    ArpaPicoCalibrateHelp => "A PICO újra lemér a felvett Motion Trackerekkel. Utána térj vissza ide.";
+    ArpaPicoWaiting => "Még nincs test. Vedd fel és kalibráld a PICO Motion Trackereket, vagy válaszd a «Becsült» módot.";
+    ArpaZenMode => "Zen mód";
+    ArpaZenSub => "Jobb kar koppintása";
+    ArpaZenHelp => "A jobb kar egy koppintásával nyitja a zen módot. Kapcsold ki, ha a játékok használják ezt a kattintást.";
 }

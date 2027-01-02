@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "끝내려면 L3 + R3를 길게 누르세요. 엄지를 올려 두면 방향 패드와 Start.";
     GamepadModeOffTitle => "게임패드 모드 꺼짐";
     GamepadModeOffBody => "컨트롤러가 VR 모드로 돌아왔습니다.";
+    TenBitColor => "10비트 색상";
+    TenBitOffSub => "부드러운 그라데이션";
+    TenBitActive => "활성: 10비트 영상";
+    TenBitInactive => "효과 없음: 여전히 8비트";
+    ArpaTenBitHelp => "하늘, 안개, 어두운 곳의 계단 현상을 줄입니다. HEVC 또는 AV1이 필요합니다.";
+    ArpaPageControllers => "컨트롤러";
+    ArpaTour => "컨트롤러 가이드";
+    ArpaTourSub => "7가지 기능, 1분";
+    ArpaTourHelp => "따라 할 수 있게 각 동작을 보여줍니다. A로 건너뜁니다.";
+    ArpaTourStart => "시작";
+    ArpaPicoCalibrate => "트래커 보정";
+    ArpaPicoCalibrateAction => "열기";
+    ArpaPicoCalibrateSub => "PICO 보정을 엽니다";
+    ArpaPicoCalibrateHelp => "Motion Trackers를 착용한 상태로 PICO에서 다시 측정한 뒤 여기로 돌아오세요.";
+    ArpaPicoWaiting => "아직 신체가 없습니다. PICO Motion Trackers를 착용해 보정하거나 «추정»을 사용하세요.";
+    ArpaZenMode => "젠 모드";
+    ArpaZenSub => "오른쪽 스틱 탭으로 진입";
+    ArpaZenHelp => "오른쪽 스틱을 한 번 눌러 젠 모드에 들어갑니다. 게임에서 이 클릭을 쓰면 끄세요.";
 }

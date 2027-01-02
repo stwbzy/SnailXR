@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Diinan ang L3 + R3 para lumabas. Nakapatong na hinlalaki: D-pad at Start.";
     GamepadModeOffTitle => "Naka-off ang gamepad mode";
     GamepadModeOffBody => "Bumalik sa VR mode ang mga controller.";
+    TenBitColor => "10-bit na kulay";
+    TenBitOffSub => "Mas makinis na gradient";
+    TenBitActive => "Aktibo: 10-bit na video";
+    TenBitInactive => "Walang epekto: 8 bit pa rin";
+    ArpaTenBitHelp => "Mas kaunting guhit sa langit, hamog at dilim. Kailangan ng HEVC o AV1.";
+    ArpaPageControllers => "Controller";
+    ArpaTour => "Gabay sa controller";
+    ArpaTourSub => "7 gamit, 1 minuto";
+    ArpaTourHelp => "Ipinapakita ang bawat kilos para ulitin mo. Laktawan gamit ang A.";
+    ArpaTourStart => "Simulan";
+    ArpaPicoCalibrate => "I-calibrate ang tracker";
+    ArpaPicoCalibrateAction => "Buksan";
+    ArpaPicoCalibrateSub => "Binubuksan ang PICO calibration";
+    ArpaPicoCalibrateHelp => "Susukatin ka ulit ng PICO gamit ang Motion Trackers. Bumalik dito pagkatapos.";
+    ArpaPicoWaiting => "Wala pang katawan. Isuot at i-calibrate ang PICO Motion Trackers, o gamitin ang «Tantiya».";
+    ArpaZenMode => "Zen mode";
+    ArpaZenSub => "Pindutin ang kanang stick";
+    ArpaZenHelp => "Papasok sa zen mode sa isang pindot ng kanang stick. I-off kung ginagamit ito ng mga laro.";
 }

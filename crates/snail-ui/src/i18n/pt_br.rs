@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Segure L3 + R3 para sair. Polegar em repouso: direcional e Start.";
     GamepadModeOffTitle => "Modo gamepad desativado";
     GamepadModeOffBody => "Os controles voltaram ao modo VR.";
+    TenBitColor => "Cor de 10 bits";
+    TenBitOffSub => "Degradês mais suaves";
+    TenBitActive => "Ativo: vídeo de 10 bits";
+    TenBitInactive => "Sem efeito: segue em 8 bits";
+    ArpaTenBitHelp => "Menos faixas em céus, névoa e áreas escuras. Precisa de HEVC ou AV1.";
+    ArpaPageControllers => "Controles";
+    ArpaTour => "Guia dos controles";
+    ArpaTourSub => "7 funções, 1 minuto";
+    ArpaTourHelp => "Mostra cada gesto para você repetir. A pula.";
+    ArpaTourStart => "Começar";
+    ArpaPicoCalibrate => "Calibrar trackers";
+    ArpaPicoCalibrateAction => "Abrir";
+    ArpaPicoCalibrateSub => "Abre a calibração do PICO";
+    ArpaPicoCalibrateHelp => "O PICO mede você de novo com os Motion Trackers vestidos. Depois volte aqui.";
+    ArpaPicoWaiting => "Sem corpo ainda. Vista e calibre seus PICO Motion Trackers, ou use «Estimado».";
+    ArpaZenMode => "Modo zen";
+    ArpaZenSub => "Toque no analógico direito";
+    ArpaZenHelp => "Entra no modo zen com um toque no analógico direito. Desative se jogos usarem esse clique.";
 }

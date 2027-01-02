@@ -1830,10 +1830,10 @@ fn roblox_vr(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<A
                     "Listo en VR, con micrófono del visor y teclado flotante. También aparece en el lanzador de tus gafas."
                         .to_owned()
                 }
-                (Language::English, Some(v)) => format!(
+                (_, Some(v)) => format!(
                     "Roblox {v} is ready in VR, with headset mic and floating keyboard. It also appears in the headset launcher."
                 ),
-                (Language::English, None) => {
+                (_, None) => {
                     "Ready in VR, with headset mic and floating keyboard. It also appears in the headset launcher."
                         .to_owned()
                 }
@@ -2043,9 +2043,9 @@ fn checks_and_facts(kit: &mut Kit<'_>, model: &mut Model, at: Rect) -> f32 {
             (Language::Spanish, true, true) => format!("{ok_count} bien · info"),
             (Language::Spanish, true, false) => format!("{ok_count} bien"),
             (Language::Spanish, false, true) => "Info del PC".to_owned(),
-            (Language::English, true, true) => format!("{ok_count} ok · info"),
-            (Language::English, true, false) => format!("{ok_count} ok"),
-            (Language::English, false, true) => "PC info".to_owned(),
+            (_, true, true) => format!("{ok_count} ok · info"),
+            (_, true, false) => format!("{ok_count} ok"),
+            (_, false, true) => "PC info".to_owned(),
             (_, false, false) => String::new(),
         }
     };

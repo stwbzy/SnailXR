@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Håll L3 + R3 för att avsluta. Tummen i vila: styrkors och Start.";
     GamepadModeOffTitle => "Gamepad-läge av";
     GamepadModeOffBody => "Kontrollerna är tillbaka i VR-läge.";
+    TenBitColor => "10-bitars färg";
+    TenBitOffSub => "Mjukare övergångar";
+    TenBitActive => "Aktiv: 10-bitars video";
+    TenBitInactive => "Ingen effekt: fortsatt 8 bit";
+    ArpaTenBitHelp => "Färre band i himmel, dimma och mörka delar. Kräver HEVC eller AV1.";
+    ArpaPageControllers => "Kontroller";
+    ArpaTour => "Kontrollguide";
+    ArpaTourSub => "7 funktioner, 1 minut";
+    ArpaTourHelp => "Visar varje gest så du kan upprepa den. A hoppar över.";
+    ArpaTourStart => "Starta";
+    ArpaPicoCalibrate => "Kalibrera trackrar";
+    ArpaPicoCalibrateAction => "Öppna";
+    ArpaPicoCalibrateSub => "Öppnar PICO-kalibrering";
+    ArpaPicoCalibrateHelp => "PICO mäter dig igen med Motion Trackers på. Kom sedan tillbaka hit.";
+    ArpaPicoWaiting => "Ingen kropp än. Ta på och kalibrera dina PICO Motion Trackers, eller använd «Uppskattad».";
+    ArpaZenMode => "Zen-läge";
+    ArpaZenSub => "Tryck höger spak för zen";
+    ArpaZenHelp => "Öppnar zen-läge med ett tryck på höger spak. Stäng av om spel använder högerspaksklick.";
 }

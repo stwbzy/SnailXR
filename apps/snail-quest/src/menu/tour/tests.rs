@@ -619,8 +619,8 @@ fn pictures_of_the_guide() {
     };
     std::fs::create_dir_all(&dir).unwrap();
     let language = match std::env::var("SNAILXR_TOUR_LANGUAGE").as_deref() {
-        Ok("en") => crate::settings::Language::English,
-        _ => crate::settings::Language::Spanish,
+        Ok("en") => Language::English,
+        _ => Language::Spanish,
     };
     let mut walk = Walk::new(
         QuestSettings {

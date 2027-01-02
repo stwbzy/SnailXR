@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Κράτα L3 + R3 για έξοδο. Αντίχειρας σε ηρεμία: D-pad και Start.";
     GamepadModeOffTitle => "Λειτουργία χειριστηρίου ανενεργή";
     GamepadModeOffBody => "Τα χειριστήρια επέστρεψαν σε λειτουργία VR.";
+    TenBitColor => "Χρώμα 10 bit";
+    TenBitOffSub => "Ομαλότερες διαβαθμίσεις";
+    TenBitActive => "Ενεργό: βίντεο 10 bit";
+    TenBitInactive => "Χωρίς επίδραση: ακόμη 8 bit";
+    ArpaTenBitHelp => "Λιγότερες ζώνες σε ουρανό, ομίχλη και σκιές. Απαιτεί HEVC ή AV1.";
+    ArpaPageControllers => "Χειριστήρια";
+    ArpaTour => "Οδηγός χειριστηρίων";
+    ArpaTourSub => "7 λειτουργίες, 1 λεπτό";
+    ArpaTourHelp => "Δείχνει κάθε κίνηση για να την επαναλάβεις. Το A την παραλείπει.";
+    ArpaTourStart => "Έναρξη";
+    ArpaPicoCalibrate => "Βαθμονόμηση tracker";
+    ArpaPicoCalibrateAction => "Άνοιγμα";
+    ArpaPicoCalibrateSub => "Ανοίγει τη βαθμονόμηση PICO";
+    ArpaPicoCalibrateHelp => "Το PICO σε μετρά ξανά με τους Motion Trackers. Μετά επέστρεψε εδώ.";
+    ArpaPicoWaiting => "Δεν υπάρχει σώμα ακόμη. Φόρεσε και βαθμονόμησε τους PICO Motion Trackers ή διάλεξε «Εκτίμηση».";
+    ArpaZenMode => "Λειτουργία Zen";
+    ArpaZenSub => "Πάτημα δεξιού μοχλού";
+    ArpaZenHelp => "Ενεργοποιεί τη λειτουργία zen με ένα πάτημα στον δεξιό μοχλό. Απενεργοποίησέ το αν το χρησιμοποιούν παιχνίδια.";
 }

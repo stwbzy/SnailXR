@@ -647,7 +647,7 @@ super::translation! {
     ArpaAlarmSnoozeOnce => "Voit torkuttaa vielä kerran.";
     ArpaAlarmSnoozeMore => "Voit torkuttaa vielä {} kertaa.";
     ArpaTabSystem => "Järjestelmä";
-    ArpaPageInterface => "Käyttöliittymä";
+    ArpaPageInterface => "Näkymä";
     ArpaGlassBlur => "Lasisumennus";
     ArpaGlassBlurOff => "Pois";
     ArpaGlassBlurHelp => "Sumennus lasipaneelien takana reaaliajassa, GPU-aika näkyvissä.";
@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Pidä L3 + R3 pohjassa poistuaksesi. Peukalo levossa: ristiohjain ja Start.";
     GamepadModeOffTitle => "Peliohjaintila pois";
     GamepadModeOffBody => "Ohjaimet palasivat VR-tilaan.";
+    TenBitColor => "10-bittinen väri";
+    TenBitOffSub => "Pehmeämmät liukuvärit";
+    TenBitActive => "Käytössä: 10-bittinen video";
+    TenBitInactive => "Ei vaikutusta: yhä 8 bittiä";
+    ArpaTenBitHelp => "Vähemmän raitoja taivaassa, sumussa ja varjoissa. Vaatii HEVC:n tai AV1:n.";
+    ArpaPageControllers => "Ohjaimet";
+    ArpaTour => "Ohjainopas";
+    ArpaTourSub => "7 toimintoa, 1 minuutti";
+    ArpaTourHelp => "Näyttää jokaisen eleen toistettavaksi. A ohittaa sen.";
+    ArpaTourStart => "Aloita";
+    ArpaPicoCalibrate => "Kalibroi seuraimet";
+    ArpaPicoCalibrateAction => "Avaa";
+    ArpaPicoCalibrateSub => "Avaa PICO-kalibroinnin";
+    ArpaPicoCalibrateHelp => "PICO mittaa sinut uudelleen Motion Trackersit päällä. Palaa sitten tänne.";
+    ArpaPicoWaiting => "Kehoa ei vielä ole. Pue ja kalibroi PICO Motion Trackers tai käytä tilaa «Arvioitu».";
+    ArpaZenMode => "Zen-tila";
+    ArpaZenSub => "Oikean sauvan painallus";
+    ArpaZenHelp => "Avaa zen-tilan oikean sauvan painalluksella. Poista käytöstä, jos pelit käyttävät sitä.";
 }

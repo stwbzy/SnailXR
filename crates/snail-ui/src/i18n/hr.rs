@@ -739,4 +739,22 @@ super::translation! {
     GamepadModeOnBody => "Drži L3 + R3 za izlaz. Palac u mirovanju: D-pad i Start.";
     GamepadModeOffTitle => "Način gamepada isključen";
     GamepadModeOffBody => "Kontroleri su se vratili u VR način.";
+    TenBitColor => "10-bitna boja";
+    TenBitOffSub => "Glađi prijelazi";
+    TenBitActive => "Aktivno: 10-bitni video";
+    TenBitInactive => "Bez učinka: i dalje 8 bita";
+    ArpaTenBitHelp => "Manje pruga na nebu, magli i tamnim dijelovima. Zahtijeva HEVC ili AV1.";
+    ArpaPageControllers => "Kontroleri";
+    ArpaTour => "Vodič za kontrolere";
+    ArpaTourSub => "7 funkcija, 1 minuta";
+    ArpaTourHelp => "Prikazuje svaku gestu da je ponoviš. A je preskače.";
+    ArpaTourStart => "Pokreni";
+    ArpaPicoCalibrate => "Kalibriraj trackere";
+    ArpaPicoCalibrateAction => "Otvori";
+    ArpaPicoCalibrateSub => "Otvara PICO kalibraciju";
+    ArpaPicoCalibrateHelp => "PICO te ponovno mjeri s postavljenim Motion Trackerima. Zatim se vrati ovdje.";
+    ArpaPicoWaiting => "Još nema tijela. Stavi i kalibriraj PICO Motion Trackere ili odaberi «Procjena».";
+    ArpaZenMode => "Zen način";
+    ArpaZenSub => "Klik desne palice za ulaz";
+    ArpaZenHelp => "Ulazi u zen način jednim klikom desne palice. Isključi ako igre koriste taj klik.";
 }
