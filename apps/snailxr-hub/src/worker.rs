@@ -15,6 +15,7 @@ use snail_hub_core::obs_plugin::{self, Places};
 use snail_hub_core::paths::Paths;
 use snail_hub_core::payload::{self, Installed, Payload};
 use snail_hub_core::preflight::{self, Report};
+use snail_hub_core::roblox_vr;
 use snail_hub_core::scripts::{self, Prepared, Selection};
 use snail_hub_core::server_link::Settings;
 use snail_hub_core::system::RealSystem;
@@ -67,6 +68,8 @@ pub enum Command {
     AutostartFix,
     /// Install the OBS source (`true`) or remove it (`false`).
     ObsPlugin(bool),
+    /// Launch Roblox VR over SnailXR's native OpenXR runtime.
+    LaunchRobloxVr,
     /// Prepare the USB cable (forward ports via `adb reverse`) and open SnailXR on the headset.
     ConnectUsb,
     /// Prepare the administrator steps that would fix what the checks found.
@@ -102,6 +105,8 @@ pub enum Update {
     Autostart(Box<autostart::Status>),
     /// How the OBS source stands.
     ObsPlugin(Box<obs_plugin::Status>),
+    /// How the optional Roblox VR companion bridge stands.
+    RobloxVr(Box<roblox_vr::Status>),
     /// The daemon cannot be reached.
     Lost(String),
     /// Something the user did worked (`true`) or failed, in words.
@@ -226,6 +231,7 @@ impl<W: Wake> Worker<W> {
         self.recheck();
         self.autostart(None);
         self.obs_plugin(None);
+        self.roblox_vr(false);
         self.refresh_paired();
         if self.settings_of.0.is_none() {
             self.refresh_settings(None);
@@ -409,6 +415,16 @@ impl<W: Wake> Worker<W> {
         }
     }
 
+    fn roblox_vr(&mut self, launch: bool) {
+        let places = roblox_vr::Places::from_process(&self.paths, &self.exe);
+        if launch {
+            let result = roblox_vr::launch_vr(&places, "balanced");
+            self.notice(result, ROBLOX_LAUNCHED);
+        }
+        let status = roblox_vr::status(&places);
+        self.send(Update::RobloxVr(Box::new(status)));
+    }
+
     fn autostart_fix(&mut self) {
         let env = Env::from_process();
         let result = autostart::resolve_conflicts(&RealSystem, &self.paths, &env);
@@ -486,10 +502,12 @@ impl<W: Wake> Worker<W> {
                 self.recheck();
                 self.autostart(None);
                 self.obs_plugin(None);
+                self.roblox_vr(false);
             }
             Command::Autostart(on) => self.autostart(Some(on)),
             Command::AutostartFix => self.autostart_fix(),
             Command::ObsPlugin(on) => self.obs_plugin(Some(on)),
+            Command::LaunchRobloxVr => self.roblox_vr(true),
             Command::ConnectUsb => self.connect_usb(),
             Command::PrepareScript => self.prepare_script(),
             Command::QuitDaemon => {
@@ -518,6 +536,8 @@ pub const OBS_INSTALLED: &str =
     "OBS plugin installed. Restart OBS and add the source SnailXR (VR view)";
 /// Said after [`Command::ObsPlugin`]`(false)`.
 pub const OBS_REMOVED: &str = "OBS plugin removed";
+/// Said after [`Command::LaunchRobloxVr`].
+pub const ROBLOX_LAUNCHED: &str = "Launching Roblox VR";
 /// Said after [`Command::Register`].
 pub const REGISTERED: &str = "Steam games use SnailXR";
 /// Said after [`Command::ConnectUsb`] when SnailXR was opened on the headset.
@@ -573,6 +593,7 @@ pub fn spawn<W: Wake>(
             worker.recheck();
             worker.autostart(None);
             worker.obs_plugin(None);
+            worker.roblox_vr(false);
         } else {
             worker.refresh_all();
         }

@@ -17,7 +17,8 @@
 //! * [`usb`]: a Quest on a cable: `adb reverse` for the server ports.
 //! * [`autostart`]: start the daemon at login (desktop autostart, systemd user unit, or the line to add).
 //! * [`obs_plugin`]: the OBS source the release carries, copied into native OBS and/or the Flatpak.
-//! * [`cli`]: the `doctor | stage | script | run | daemon | ctl | autostart | obs` commands.
+//! * [`roblox_vr`]: the optional Roblox VR companion bridge (Sober read-only + native OpenXR).
+//! * [`cli`]: the `doctor | stage | script | run | daemon | ctl | autostart | obs | roblox` commands.
 //!
 //! The app never runs `sudo` itself: it only generates text for the user to run.
 
@@ -35,6 +36,7 @@ pub mod obs_plugin;
 pub mod paths;
 pub mod payload;
 pub mod preflight;
+pub mod roblox_vr;
 pub mod scripts;
 pub mod server_link;
 pub mod sha256;

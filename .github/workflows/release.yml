@@ -88,7 +88,7 @@ jobs:
           tar -tzf "snailxr-$VERSION-linux-x86_64.tar.gz" > "$RUNNER_TEMP/contents.txt"
           cat "$RUNNER_TEMP/contents.txt"
           for entry in bin/snail-server bin/snail-capture bin/snailxr-hub openvr/bin/linux64/vrclient.so \
-              openvr/bin/version.txt obs/snailxr-source.so bin/snail-spout-bridge \
+              openvr/bin/version.txt openxr/libsnailxr_openxr.so obs/snailxr-source.so bin/snail-spout-bridge \
               bin/snail-spout-helper.exe install.sh uninstall.sh THIRD_PARTY_NOTICES.md INSTALL.md; do
             grep -qE "^(\./)?snailxr-$VERSION/$entry\$" "$RUNNER_TEMP/contents.txt" \
               || { echo "falta $entry en el paquete" >&2; exit 1; }
@@ -186,9 +186,62 @@ jobs:
             ${{ runner.temp }}/dist/THIRD_PARTY_NOTICES.md
           if-no-files-found: error
 
+  roblox-vr:
+    name: Puente Roblox VR (companion)
+    needs: version
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Dependencias de compilación de Mocktail
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils cmake git ninja-build pkg-config lld \
+            libsdl3-dev libsdl3-ttf-dev libcurl4-openssl-dev libssl-dev \
+            nlohmann-json3-dev libyaml-dev libelf-dev libminizip-dev \
+            libcapstone-dev libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libsecret-1-dev \
+            libutf8proc-dev libfontconfig1-dev libegl-dev libvulkan-dev \
+            libplacebo-dev libpng-dev zlib1g-dev libgtest-dev \
+            libx11-dev libxrandr-dev libwayland-dev glslc patchelf file
+      - name: Compilar overlays Roblox VR y ejecutar pruebas
+        env:
+          ROBLOX_VR_BUILD_TYPE: Release
+          ROBLOX_VR_BUILD_JOBS: "4"
+        run: |
+          bash integrations/roblox-vr/launcher/build.sh
+          ctest --test-dir integrations/roblox-vr/build-roblox-launcher --output-on-failure
+          python3 -B -m unittest discover -s integrations/roblox-vr/launcher -v
+      - name: Empaquetar tarball companion
+        run: |
+          bash integrations/roblox-vr/package.sh \
+            --version "$VERSION" \
+            --out "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c "snailxr-roblox-vr-$VERSION-linux-x86_64.tar.gz.sha256"
+          tar -tzf "snailxr-roblox-vr-$VERSION-linux-x86_64.tar.gz" > "$RUNNER_TEMP/roblox-contents.txt"
+          for entry in bin/mocktail bin/mocktail_updater bin/mocktail-vr-probe \
+              bin/snailxr-roblox-canary bin/snailxr-roblox-import \
+              config/roblox_compatibility.json launcher/launcher.py \
+              tools/roblox-vr.sh install.sh THIRD_PARTY.md; do
+            grep -qE "^(\./)?snailxr-roblox-vr-$VERSION/$entry\$" "$RUNNER_TEMP/roblox-contents.txt" \
+              || { echo "falta $entry en snailxr-roblox-vr" >&2; exit 1; }
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: roblox-vr
+          path: |
+            ${{ runner.temp }}/dist/snailxr-roblox-vr-*-linux-x86_64.tar.gz
+            ${{ runner.temp }}/dist/snailxr-roblox-vr-*-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
   draft-release:
     name: Release en borrador
-    needs: [version, host, apk]
+    needs: [version, host, apk, roblox-vr]
     if: github.repository == 'stwbzy/SnailXR'
     runs-on: ubuntu-24.04
     environment: release
@@ -234,6 +287,7 @@ jobs:
             dist/SnailXR_Server-*-x86_64.AppImage
             dist/SnailXR_Server-*-x86_64.AppImage.zsync
             dist/snailxr-*-linux-x86_64.tar.gz
+            dist/snailxr-roblox-vr-*-linux-x86_64.tar.gz
             dist/snailxr-*-quest.apk
       - name: Crear el borrador
         env:
@@ -259,6 +313,8 @@ jobs:
             via \`AppImageUpdate\` / \`appimageupdatetool\` (\`.zsync\` included).
           - \`snailxr-$VERSION-linux-x86_64.tar.gz\`: the same for the terminal or a package.
             See \`INSTALL.md\` inside.
+          - \`snailxr-roblox-vr-$VERSION-linux-x86_64.tar.gz\`: optional Roblox VR companion
+            bridge (native OpenXR, Quest microphone, floating VR keyboard, Bubblewrap sandbox).
           - \`snailxr-$VERSION-quest.apk\`: headset app, installed by sideloading.
 
           Check your downloads with \`sha256sum -c <file>.sha256\` or verify build provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.

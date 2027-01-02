@@ -356,6 +356,10 @@ impl App {
                     self.model.obs_busy = true;
                     self.send(Command::ObsPlugin(on));
                 }
+                Action::LaunchRobloxVr => {
+                    self.model.roblox_busy = true;
+                    self.send(Command::LaunchRobloxVr);
+                }
                 Action::ConnectUsb => {
                     self.model.usb_busy = true;
                     self.send(Command::ConnectUsb);

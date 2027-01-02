@@ -210,6 +210,7 @@ SnailXR's mascot is **Lag** — a snail wearing a VR headset, always drawn in si
 | Package | Purpose |
 | --- | --- |
 | [obs-snailxr](integrations/obs-snailxr/README.md) | «SnailXR (VR view)» & Spout camera OBS Studio plugin (`spectator.sock` / `spout.sock`) |
+| [roblox-vr](integrations/roblox-vr/README.md) | Optional isolated Roblox VR bridge over native OpenXR, Quest mic & `TEXT_INPUT_V1` keyboard |
 | [headset-sim](labs/headset-sim/README.md) | Headless simulated headset client (`discover`, Wi-Fi/loss/FEC/SSW) and Linux `mock-vr` |
 | [network-lab](labs/network-lab/README.md) | Isolated network transport, deterministic impairment, and fragmentation benchmarks |
 | [pcvr-lab](labs/pcvr-lab/README.md) | Layer/provider ABI checks and opt-in GPU encoder checks |
@@ -257,6 +258,7 @@ tools/build_quest_apk.sh --release
 Optional source integrations:
 - **Desktop mode capture:** Works without root via `xdg-desktop-portal` + PipeWire; for zero-overhead DRM/KMS capture, run `tools/install_capture_helper.sh` (or `--group snailxr` on multi-user systems, removable via `tools/uninstall_capture_helper.sh`).
 - **OBS Studio mirror plugin:** `tools/install_obs_plugin.sh`.
+- **Roblox VR companion bridge (optional):** [`integrations/roblox-vr/README.md`](integrations/roblox-vr/README.md).
 
 ---
 

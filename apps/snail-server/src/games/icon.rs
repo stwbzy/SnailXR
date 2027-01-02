@@ -7,7 +7,7 @@ use std::io::{BufReader, Cursor};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use super::Game;
+use super::{Game, LaunchTarget};
 
 /// Side of the icons sent to the headset.
 pub const ICON_SIDE: usize = 192;
@@ -30,17 +30,27 @@ struct Picture {
 /// Files that may hold the icon of `game`, best first.
 pub fn icon_sources(game: &Game) -> Vec<PathBuf> {
     let mut sources = Vec::new();
-    // `<data>/Steam` sits next to `<data>/icons`, also inside the Flatpak.
-    if let Some(data) = game.steam.path.parent() {
-        let icon = data.join(format!(
-            "icons/hicolor/256x256/apps/steam_icon_{}.png",
-            game.app_id
-        ));
-        if icon.is_file() {
-            sources.push(icon);
+    match &game.target {
+        LaunchTarget::Steam(steam) => {
+            // `<data>/Steam` sits next to `<data>/icons`, also inside the Flatpak.
+            if let Some(data) = steam.path.parent() {
+                let icon = data.join(format!(
+                    "icons/hicolor/256x256/apps/steam_icon_{}.png",
+                    game.app_id
+                ));
+                if icon.is_file() {
+                    sources.push(icon);
+                }
+            }
+            sources.extend(game_exes(&game.install_dir));
+        }
+        LaunchTarget::RobloxVr { .. } => {
+            let icon = game.install_dir.join("icon.png");
+            if icon.is_file() {
+                sources.push(icon);
+            }
         }
     }
-    sources.extend(game_exes(&game.install_dir));
     sources
 }
 

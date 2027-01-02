@@ -12,6 +12,7 @@ use crate::net::Ipv4Cidr;
 use crate::obs_plugin::{self, Places};
 use crate::paths::Paths;
 use crate::preflight::{self, Status};
+use crate::roblox_vr;
 use crate::scripts::{self, Selection};
 use crate::signal;
 use crate::store::HubConfig;
@@ -43,6 +44,8 @@ USAGE:
   snailxr-hub-cli obs status|install|uninstall
                                               the «SnailXR (VR view)» source in native OBS and/or the
                                               OBS Flatpak (no root; restart OBS afterwards)
+  snailxr-hub-cli roblox status|import-sober|launch [--quality balanced|quality|performance|legacy]
+                                              inspect or launch the optional Roblox VR bridge
 
   snailxr-hub-cli usb [connect]               a Quest on a USB cable: forward the server ports with
                                               `adb reverse` and say what the cable negotiated (`connect`
@@ -367,6 +370,48 @@ pub fn obs_command(
     Ok(0)
 }
 
+/// `roblox`: checks status, imports Sober APKs read-only, or launches Roblox VR.
+pub fn roblox_command(
+    system: &dyn System,
+    places: &roblox_vr::Places,
+    args: &[String],
+    out: &mut dyn Write,
+) -> Result<i32, String> {
+    let mut owned = args.to_vec();
+    let sub = if owned.is_empty() {
+        "status".to_owned()
+    } else {
+        owned.remove(0)
+    };
+    match sub.as_str() {
+        "status" => {
+            finish(&owned, out)?;
+            let status = roblox_vr::status(places);
+            let _ = write!(out, "{}", roblox_vr::describe(&status));
+            Ok(i32::from(!status.ready()))
+        }
+        "import-sober" => {
+            finish(&owned, out)?;
+            let output = roblox_vr::import_sober(system, places)?;
+            if !output.is_empty() {
+                let _ = writeln!(out, "{output}");
+            }
+            Ok(0)
+        }
+        "launch" => {
+            let quality = take_value(&mut owned, "--quality")?.unwrap_or_else(|| "balanced".into());
+            finish(&owned, out)?;
+            roblox_vr::launch_vr(places, &quality)?;
+            let _ = writeln!(out, "Launched Roblox VR (quality={quality})");
+            Ok(0)
+        }
+        _ => {
+            let _ = write!(out, "{USAGE}");
+            Err("unknown roblox command".into())
+        }
+    }
+}
+
 /// Entry point of `snailxr-hub-cli`. Returns the process exit code.
 pub fn main_with(mut args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
@@ -419,6 +464,12 @@ pub fn main_with(mut args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write
                 std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
             let places = Places::from_process(&paths);
             obs_command(&RealSystem, &paths, &places, &exe, &args, out)
+        }
+        "roblox" => {
+            let exe =
+                std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
+            let places = roblox_vr::Places::from_process(&paths, &exe);
+            roblox_command(&RealSystem, &places, &args, out)
         }
         other => {
             let _ = write!(out, "{USAGE}");

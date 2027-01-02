@@ -27,6 +27,16 @@ use steam::{recent_vr_games, steam_roots, SteamRoot};
 /// preparing shaders after an update takes longer.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Synthetic app ID for the optional Roblox VR companion bridge (`"ROBX"`).
+pub const ROBLOX_VR_APP_ID: u32 = 0x524F_4258;
+
+/// How a listed VR game is launched.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LaunchTarget {
+    Steam(SteamRoot),
+    RobloxVr { launcher: PathBuf },
+}
+
 /// An installed VR game.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Game {
@@ -35,7 +45,7 @@ pub struct Game {
     /// Unix seconds.
     pub last_played: u64,
     pub install_dir: PathBuf,
-    pub steam: SteamRoot,
+    pub target: LaunchTarget,
 }
 
 /// What became of the last order to open a game.
@@ -284,6 +294,14 @@ impl Launcher {
     /// Reads the games again; icons only when their file changed.
     fn refresh(&mut self) {
         self.games = recent_vr_games(&steam_roots(&self.home), &self.played);
+        if let Some(roblox) = roblox_vr_game(&self.home, &self.played) {
+            if self.games.iter().all(|g| g.app_id != roblox.app_id) {
+                self.games.push(roblox);
+                self.games
+                    .sort_by_key(|g| (std::cmp::Reverse(g.last_played), g.app_id));
+                self.games.truncate(steam::MAX_GAMES);
+            }
+        }
         let mut old = std::mem::take(&mut self.icons);
         for game in &self.games {
             let mut known = old.remove(&game.app_id).unwrap_or_default();
@@ -470,13 +488,75 @@ fn running_app_id(pid: u32) -> Option<u32> {
     app_id_in(&std::fs::read(format!("/proc/{pid}/environ")).ok()?)
 }
 
-/// `SteamAppId` in a `/proc/<pid>/environ`; 0 is a program outside Steam.
+/// Detects an installed Roblox VR companion bridge with an active verified payload.
+fn roblox_vr_game(home: &std::path::Path, played: &HashMap<u32, u64>) -> Option<Game> {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/state"));
+    let mut candidates = Vec::new();
+    if let Some(override_dir) = std::env::var_os("SNAILXR_ROBLOX_VR_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        candidates.push(override_dir);
+    }
+    candidates.push(data_home.join("snailxr/roblox-vr"));
+
+    for root in candidates {
+        let launcher = root.join("tools/roblox-vr.sh");
+        if !launcher.is_file() {
+            continue;
+        }
+        let state_dir = if root.join("bin/mocktail").is_file()
+            && root.join("config/roblox_compatibility.json").is_file()
+        {
+            std::env::var_os("SNAILXR_ROBLOX_STATE_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| state_home.join("snailxr/roblox-vr"))
+        } else if root.join("build-roblox-launcher/mocktail").is_file() {
+            root.join("build-roblox-launcher-state")
+        } else {
+            continue;
+        };
+        if !state_dir.join("data/current.json").is_file() {
+            continue;
+        }
+        return Some(Game {
+            app_id: ROBLOX_VR_APP_ID,
+            name: "Roblox VR".to_owned(),
+            last_played: played.get(&ROBLOX_VR_APP_ID).copied().unwrap_or(1),
+            install_dir: root,
+            target: LaunchTarget::RobloxVr { launcher },
+        });
+    }
+    None
+}
+
+/// `SteamAppId` in a `/proc/<pid>/environ`; falls back to Roblox VR bridge detection.
 fn app_id_in(environ: &[u8]) -> Option<u32> {
-    let value = environ
+    if let Some(value) = environ
         .split(|byte| *byte == 0)
-        .find_map(|variable| variable.strip_prefix(b"SteamAppId="))?;
-    let app_id = std::str::from_utf8(value).ok()?.parse().ok()?;
-    (app_id != 0).then_some(app_id)
+        .find_map(|variable| variable.strip_prefix(b"SteamAppId="))
+    {
+        if let Some(app_id) = std::str::from_utf8(value)
+            .ok()
+            .and_then(|text| text.parse::<u32>().ok())
+        {
+            if app_id != 0 {
+                return Some(app_id);
+            }
+        }
+    }
+    let is_roblox_vr = environ
+        .split(|byte| *byte == 0)
+        .any(|variable| variable == b"MOCKTAIL_VR_ENABLED=1");
+    is_roblox_vr.then_some(ROBLOX_VR_APP_ID)
 }
 
 /// Whether any process of this user belongs to the game.
@@ -627,6 +707,10 @@ pub(crate) mod tests {
     fn the_app_id_comes_from_the_environment() {
         assert_eq!(app_id_in(b"A=1\0SteamAppId=438100\0B=2"), Some(438_100));
         assert_eq!(app_id_in(b"XSteamAppId=5\0SteamAppId=0\0"), None);
+        assert_eq!(
+            app_id_in(b"MOCKTAIL_VR_ENABLED=1\0SNAILXR_ROBLOX_VR_QUALITY=balanced"),
+            Some(ROBLOX_VR_APP_ID)
+        );
         assert_eq!(app_id_in(b""), None);
     }
 

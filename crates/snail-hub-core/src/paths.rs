@@ -94,6 +94,39 @@ impl Paths {
             .join("openvrpaths.vrpath")
     }
 
+    /// Directory containing the bundled native OpenXR runtime and manifest.
+    pub fn openxr_dir(&self) -> PathBuf {
+        self.current().join("openxr")
+    }
+
+    /// Native OpenXR runtime shared library (`libsnailxr_openxr.so`).
+    pub fn openxr_lib(&self) -> PathBuf {
+        self.openxr_dir().join("libsnailxr_openxr.so")
+    }
+
+    /// Per-user OpenXR runtime manifest pointing at [`Paths::openxr_lib`].
+    pub fn openxr_manifest(&self) -> PathBuf {
+        self.openxr_dir().join("snailxr_openxr.json")
+    }
+
+    /// User-level active OpenXR runtime manifest (`~/.config/openxr/1/active_runtime.json`).
+    pub fn openxr_active_runtime(&self) -> PathBuf {
+        self.config_home().join("openxr/1/active_runtime.json")
+    }
+
+    /// Installed optional Roblox VR companion bridge (`~/.local/share/snailxr/roblox-vr`).
+    pub fn roblox_vr_dir(&self) -> PathBuf {
+        self.data.join("roblox-vr")
+    }
+
+    /// Private isolated state of the installed Roblox VR companion bridge
+    /// (`~/.local/state/snailxr/roblox-vr`).
+    pub fn roblox_vr_state_dir(&self) -> PathBuf {
+        self.state
+            .parent()
+            .map_or_else(|| self.state.join("roblox-vr"), |p| p.join("roblox-vr"))
+    }
+
     /// What `uninstall.sh` reads to know what was installed.
     pub fn install_state(&self) -> PathBuf {
         self.data.join("state")
@@ -315,6 +348,33 @@ mod tests {
         assert_eq!(
             moved.autostart_desktop(),
             Path::new("/cfg/autostart/snailxr-hub.desktop")
+        );
+    }
+
+    #[test]
+    fn openxr_paths_follow_data_and_config_homes() {
+        let paths = Paths::from_lookup(env(&[
+            ("HOME", "/home/ana"),
+            ("XDG_DATA_HOME", "/data"),
+            ("XDG_CONFIG_HOME", "/cfg"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            paths.openxr_lib(),
+            Path::new("/data/snailxr/current/openxr/libsnailxr_openxr.so")
+        );
+        assert_eq!(
+            paths.openxr_manifest(),
+            Path::new("/data/snailxr/current/openxr/snailxr_openxr.json")
+        );
+        assert_eq!(
+            paths.openxr_active_runtime(),
+            Path::new("/cfg/openxr/1/active_runtime.json")
+        );
+        assert_eq!(paths.roblox_vr_dir(), Path::new("/data/snailxr/roblox-vr"));
+        assert_eq!(
+            paths.roblox_vr_state_dir(),
+            Path::new("/home/ana/.local/state/snailxr/roblox-vr")
         );
     }
 

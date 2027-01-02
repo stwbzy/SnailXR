@@ -1,0 +1,6 @@
+mocktail-vr/
+build-roblox-launcher/
+build-roblox-launcher-deps/
+build-roblox-launcher-state/
+__pycache__/
+*.pyc

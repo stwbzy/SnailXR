@@ -155,6 +155,8 @@ jobs:
       - run: bash tools/dist/test_install.sh
       - run: bash tools/dist/test_doctor_firewall.sh
       - run: bash tools/dist/test_doctor_gpu.sh
+      - name: Pruebas unitarias del launcher Roblox VR (Python)
+        run: python3 -B -m unittest discover -s integrations/roblox-vr/launcher -v
       - name: Empaquetado y AppImage
         run: |
           MAX_GLIBC=2.34 bash tools/dist/test_packaging.sh \

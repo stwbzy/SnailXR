@@ -269,6 +269,29 @@ pub fn obs(installed: bool) -> snail_hub_core::obs_plugin::Status {
     }
 }
 
+/// How the optional Roblox VR companion bridge stands, for the tests.
+pub fn roblox(ready: bool) -> snail_hub_core::roblox_vr::Status {
+    use snail_hub_core::roblox_vr::{ActivePayload, Bridge, Status};
+    Status {
+        bridge: ready.then(|| Bridge {
+            root: "/home/user/.local/share/snailxr/roblox-vr".into(),
+            launcher: "/home/user/.local/share/snailxr/roblox-vr/tools/roblox-vr.sh".into(),
+            binary: "/home/user/.local/share/snailxr/roblox-vr/bin/mocktail".into(),
+            state_dir: "/home/user/.local/state/snailxr/roblox-vr".into(),
+        }),
+        bwrap_found: ready,
+        python3_found: ready,
+        openxr_ready: ready,
+        openxr_manifest: ready
+            .then(|| "/home/user/.local/share/snailxr/current/openxr/snailxr_openxr.json".into()),
+        sober_apks_found: true,
+        active_payload: ready.then(|| ActivePayload {
+            payload_id: "3222-a67a91ef96c700c0730acd36a250c2f93cfafbc1".into(),
+            version_name: "2.742.1059".into(),
+        }),
+    }
+}
+
 /// How starting with the session stands, for the tests: installed, off, done by systemd.
 pub fn autostart(enabled: bool) -> snail_hub_core::autostart::Status {
     use snail_hub_core::autostart::{Method, Status};

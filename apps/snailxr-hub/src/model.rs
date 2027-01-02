@@ -181,6 +181,10 @@ pub struct Model {
     pub obs: Option<snail_hub_core::obs_plugin::Status>,
     /// Installing or removing it was asked and not answered yet.
     pub obs_busy: bool,
+    /// How the optional Roblox VR companion bridge stands; `None` until read.
+    pub roblox: Option<snail_hub_core::roblox_vr::Status>,
+    /// Launching Roblox VR was asked and not answered yet.
+    pub roblox_busy: bool,
     /// A 1-click USB connect attempt is running.
     pub usb_busy: bool,
     /// The administrator steps that would fix them.
@@ -225,6 +229,8 @@ impl Model {
             autostart: None,
             obs: None,
             obs_busy: false,
+            roblox: None,
+            roblox_busy: false,
             usb_busy: false,
             script: None,
             script_asked: false,
@@ -311,6 +317,12 @@ impl Model {
                 let changed = self.obs.as_ref() != Some(&*status) || self.obs_busy;
                 self.obs = Some(*status);
                 self.obs_busy = false;
+                changed
+            }
+            Update::RobloxVr(status) => {
+                let changed = self.roblox.as_ref() != Some(&*status) || self.roblox_busy;
+                self.roblox = Some(*status);
+                self.roblox_busy = false;
                 changed
             }
             Update::Script(script) => {

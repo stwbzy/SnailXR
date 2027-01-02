@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::Game;
+use super::{Game, LaunchTarget};
 
 /// Games offered to the headset.
 pub const MAX_GAMES: usize = snail_protocol::MAX_GAMES;
@@ -198,7 +198,7 @@ pub fn recent_vr_games(roots: &[SteamRoot], played: &HashMap<u32, u64>) -> Vec<G
                         name: app.name,
                         last_played,
                         install_dir,
-                        steam: root.clone(),
+                        target: LaunchTarget::Steam(root.clone()),
                     });
                 }
             }
@@ -298,7 +298,10 @@ mod tests {
         add_game(&library, 8, "Elsewhere", 5, 4);
         let games = recent_vr_games(&steam_roots(home.path()), &HashMap::from([(8, 6)]));
         assert_eq!(games.len(), 1);
-        assert_eq!(games[0].steam.kind, SteamKind::Flatpak);
+        assert!(matches!(
+            &games[0].target,
+            LaunchTarget::Steam(root) if root.kind == SteamKind::Flatpak
+        ));
         assert_eq!(games[0].last_played, 6);
     }
 }

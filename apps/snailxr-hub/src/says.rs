@@ -14,7 +14,8 @@ use snail_ui::Language;
 
 use crate::model::{Link, Model, Page, Setup, Ssw};
 use crate::worker::{
-    OBS_INSTALLED, OBS_REMOVED, REGISTERED, UPDATED, UPDATED_LATER, USB_CONNECTED, USB_READY,
+    OBS_INSTALLED, OBS_REMOVED, REGISTERED, ROBLOX_LAUNCHED, UPDATED, UPDATED_LATER, USB_CONNECTED,
+    USB_READY,
 };
 
 /// English or Spanish.
@@ -797,6 +798,7 @@ pub fn reason(language: Language, text: &str) -> String {
                 .to_owned()
         }
         OBS_REMOVED => return "Plugin de OBS quitado".to_owned(),
+        ROBLOX_LAUNCHED => return "Abriendo Roblox VR".to_owned(),
         "no clipboard available" => return "No se puede usar el portapapeles".to_owned(),
         "Connect this PC to the headset's local network so the firewall rule knows which network to allow" => {
             return "Conecta este PC a la red local del visor para que el cortafuegos sepa qué red permitir"

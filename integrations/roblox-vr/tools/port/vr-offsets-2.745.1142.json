@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "tool": "find_roblox_vr_offsets",
+  "elf": {
+    "path": "build-roblox-launcher-state/data/payloads/20136-791c3f9ef0857460f52862b6c4b3a6c96009be11/libroblox.so",
+    "size": 116461944,
+    "build_id": "791c3f9ef0857460f52862b6c4b3a6c96009be11",
+    "sha256": "8afce3e695d08fe830d7857752c459de9a06c97390c7365a6660827e5d072e78"
+  },
+  "vr_debug_device_bridge": {
+    "vtable_rva": "0x6c16250",
+    "constructor_rva": "0x5016414",
+    "state_getter_rva": "0x50167f6",
+    "eye_getter_rva": "0x50167e6",
+    "eye_initializer_rva": "0x5016818",
+    "emulator_flag_storage_rva": "0x6ead3b8",
+    "device_create_framebuffer_vtable_offset": "0x1a0"
+  },
+  "vr_bridge_supplement": {
+    "state_memcpy_rva": "0x6946880",
+    "user_cframe_selector_offset": "0x100",
+    "user_cframe_base_offset": "0x164",
+    "camera_head_scale_offset": "0x128",
+    "state_getter_vtable_slot_offset": "0x28",
+    "eye_getter_vtable_slot_offset": "0x48",
+    "eye_initializer_vtable_slot_offset": "0xd0",
+    "haptic_sink_rva": "0x1ae2110",
+    "haptic_sink_vtable_slot_offset": "0x18",
+    "world_pointer_getter_rva": "0x4b561e8",
+    "workspace_getter_rva": "0x2220136",
+    "workspace_camera_vtable_offset": "0x3a0",
+    "new_vr_system_hand_pitch_storage_rva": "0x6eacd40",
+    "new_vr_system_hand_pitch_default_degrees": 20
+  },
+  "evidence": [
+    "RTTI: mangled name 'N3RBX8Graphics13DebugDeviceVRE' at 0xa5c540 -> typeinfo 0x6c163b0 -> vtable 0x6c16250 through APS2 relative relocations",
+    "state getter: sret memcpy of 0x138 bytes from +0x14 at vtable+0x28 -> 0x50167f6",
+    "eye getter: movsxd/shl/mov [rdi+rax+0x150] at vtable+0x48 -> 0x50167e6",
+    "eye initializer: 'VR Eye' label, ready bytes ['0x94', '0x144', '0x147'], slot arrays +0x150/+0x170 at vtable+0xd0 -> 0x5016818",
+    "haptic sink: 1-byte ret stub at vtable+0x18 -> 0x1ae2110",
+    "constructor: vtable store, 'DebugDevice' name at +0x8, type 6 at +0x10, memset 0x134 of +0x14 -> 0x5016414",
+    "device createFramebuffer: mov rax,[rax+0x1a0]; call rax inside the eye initializer",
+    "hand pitch: dword default 20 degrees with name pointer at storage+8 -> 0x6eacd40",
+    "pointer getter: UserCFrame selector +0x100, base +0x164, stride 0x30, HeadScale +0x128 -> 0x4b561e8",
+    "workspace getter 0x2220136 via mov rdi,rsi + direct call; camera via call [rcx+0x3a0]"
+  ],
+  "warnings": [
+    "emulator flag storage derived from the registration contract only; the zero-initializing writer was not found"
+  ]
+}

@@ -6,7 +6,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use super::steam::SteamKind;
-use super::Game;
+use super::{Game, LaunchTarget};
 
 /// Why a game did not open in VR.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,13 +48,21 @@ fn launch_line(game: &Game, scope: bool) -> Vec<OsString> {
     if scope {
         line.extend(["systemd-run", "--user", "--scope", "--quiet", "--collect"].map(Into::into));
     }
-    match game.steam.kind {
-        SteamKind::Native => line.push("steam".into()),
-        SteamKind::Flatpak => {
-            line.extend(["flatpak", "run", "com.valvesoftware.Steam"].map(Into::into));
+    match &game.target {
+        LaunchTarget::Steam(root) => {
+            match root.kind {
+                SteamKind::Native => line.push("steam".into()),
+                SteamKind::Flatpak => {
+                    line.extend(["flatpak", "run", "com.valvesoftware.Steam"].map(Into::into));
+                }
+            }
+            line.push(format!("steam://launch/{}/VR", game.app_id).into());
+        }
+        LaunchTarget::RobloxVr { launcher } => {
+            line.push(launcher.as_os_str().to_os_string());
+            line.push("vr".into());
         }
     }
-    line.push(format!("steam://launch/{}/VR", game.app_id).into());
     line
 }
 
@@ -76,7 +84,13 @@ pub fn start(game: &Game) -> io::Result<()> {
         command.env_remove(name);
     }
     let program = &line[if scope { 5 } else { 0 }];
-    if !in_path(program) {
+    let program_path = std::path::Path::new(program);
+    let available = if program_path.is_absolute() {
+        program_path.is_file()
+    } else {
+        in_path(program)
+    };
+    if !available {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("'{}' is not installed", program.to_string_lossy()),
@@ -107,10 +121,10 @@ mod tests {
             name: "VRChat".into(),
             last_played: 1,
             install_dir: "/x".into(),
-            steam: SteamRoot {
+            target: LaunchTarget::Steam(SteamRoot {
                 path: "/s".into(),
                 kind,
-            },
+            }),
         };
         assert_eq!(
             launch_line(&game(SteamKind::Native), false),
@@ -127,5 +141,15 @@ mod tests {
                 "steam://launch/438100/VR"
             ]
         );
+        let roblox = Game {
+            app_id: crate::games::ROBLOX_VR_APP_ID,
+            name: "Roblox VR".into(),
+            last_played: 1,
+            install_dir: "/r".into(),
+            target: LaunchTarget::RobloxVr {
+                launcher: "/r/tools/roblox-vr.sh".into(),
+            },
+        };
+        assert_eq!(launch_line(&roblox, false), ["/r/tools/roblox-vr.sh", "vr"]);
     }
 }

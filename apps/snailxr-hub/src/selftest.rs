@@ -94,6 +94,7 @@ pub fn model(language: Language, theme: Theme, page: Page, status: DaemonStatus)
         Update::Report(Box::new(samples::report())),
         Update::Autostart(Box::new(samples::autostart(false))),
         Update::ObsPlugin(Box::new(samples::obs(false))),
+        Update::RobloxVr(Box::new(samples::roblox(false))),
         Update::Script(Some(Ok(samples::script()))),
     ] {
         model.apply(update, now);

@@ -45,6 +45,8 @@ pub enum Action {
     AutostartFix,
     /// Install the OBS source (`true`) or remove it (`false`).
     ObsPlugin(bool),
+    /// Launch Roblox VR over SnailXR's native OpenXR runtime.
+    LaunchRobloxVr,
     /// Prepare the USB cable and open SnailXR on the headset.
     ConnectUsb,
     /// Put the line for the window manager's configuration on the clipboard.
@@ -1648,6 +1650,7 @@ fn pc(
     y = checks(kit, model, at.from(y)) + GAP;
     y = facts(kit, model, at.from(y));
     y = obs_plugin(kit, model, at.from(y), actions);
+    y = roblox_vr(kit, model, at.from(y), actions);
 
     let mut row = Rect::new(at.x, y, at.w, BUTTON);
     let half = row.take_left((row.w - 8.0) * 0.5);
@@ -1674,6 +1677,77 @@ fn pc(
         actions.push(Action::QuitAndStop);
     }
     quit.bottom()
+}
+
+/// Optional Roblox VR companion bridge: hidden unless installed or Sober APKs are present.
+fn roblox_vr(kit: &mut Kit<'_>, model: &mut Model, at: Rect, actions: &mut Vec<Action>) -> f32 {
+    let l = model.language;
+    let Some(status) = model.roblox.as_ref() else {
+        return at.y;
+    };
+    if !status.installed() && !status.sober_apks_found {
+        return at.y;
+    }
+    let name = "Roblox VR";
+    if status.ready() {
+        let ver = status
+            .active_payload
+            .as_ref()
+            .map(|p| p.version_name.as_str())
+            .filter(|v| !v.is_empty());
+        let text = match (l, ver) {
+            (Language::Spanish, Some(v)) => format!(
+                "Roblox {v} listo sobre OpenXR nativo de SnailXR, con micrófono del visor y teclado flotante VR."
+            ),
+            (Language::Spanish, None) => {
+                "Listo sobre OpenXR nativo de SnailXR, con micrófono del visor y teclado flotante VR."
+                    .to_owned()
+            }
+            (Language::English, Some(v)) => format!(
+                "Roblox {v} is ready on SnailXR's native OpenXR runtime, with headset mic and floating VR keyboard."
+            ),
+            (Language::English, None) => {
+                "Ready on SnailXR's native OpenXR runtime, with headset mic and floating VR keyboard."
+                    .to_owned()
+            }
+        };
+        let label = if model.roblox_busy {
+            t(l, "Launching…", "Abriendo…")
+        } else {
+            t(l, "Launch Roblox VR", "Abrir Roblox VR")
+        };
+        let (clicked, y) = offer(kit, at, "roblox-launch", &text, label, !model.roblox_busy);
+        if clicked {
+            actions.push(Action::LaunchRobloxVr);
+        }
+        return y + GAP;
+    }
+    let text = if !status.installed() {
+        t(
+            l,
+            "Sober Roblox APKs detected. Install the optional snailxr-roblox-vr companion package to play Roblox in VR.",
+            "Se detectaron los APKs de Roblox en Sober. Instala el paquete opcional snailxr-roblox-vr para jugar Roblox en VR.",
+        )
+    } else if !status.bwrap_found {
+        t(
+            l,
+            "Install bubblewrap (bwrap) to enable the isolated Roblox VR sandbox.",
+            "Instala bubblewrap (bwrap) para habilitar el entorno aislado de Roblox VR.",
+        )
+    } else if !status.openxr_ready {
+        t(
+            l,
+            "SnailXR's native OpenXR runtime is missing. Reinstall SnailXR first.",
+            "Falta el runtime OpenXR nativo de SnailXR. Reinstala SnailXR primero.",
+        )
+    } else {
+        t(
+            l,
+            "Bridge installed, but no verified Roblox payload is active yet. Run `snailxr-hub-cli roblox import-sober` and approve it with `canary`.",
+            "Puente instalado, pero aún no hay un payload de Roblox verificado. Ejecuta `snailxr-hub-cli roblox import-sober` y apruébalo con `canary`.",
+        )
+    };
+    kit.group(at, |kit, inside| told(kit, inside, name, text)) + GAP
 }
 
 fn checks(kit: &mut Kit<'_>, model: &Model, at: Rect) -> f32 {

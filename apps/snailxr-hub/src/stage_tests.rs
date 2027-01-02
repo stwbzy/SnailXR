@@ -763,6 +763,20 @@ fn obs_plugin_card_shows_mirror_toggle_and_missing_bridge_notice() {
 }
 
 #[test]
+fn roblox_vr_card_offers_launch_when_ready_and_stays_hidden_otherwise() {
+    for language in [Language::Spanish, Language::English] {
+        let mut desk = Desk::new(Page::Pc, samples::waiting());
+        desk.model.language = language;
+        desk.model.roblox = Some(samples::roblox(true));
+        desk.look();
+        desk.reach("roblox-launch");
+        let scene = desk.look();
+        check_texts(&mut desk.stage, &scene, "roblox-card-ready");
+        assert_eq!(desk.click("roblox-launch"), [Action::LaunchRobloxVr]);
+    }
+}
+
+#[test]
 fn usb_ready_offers_one_click_connect_button() {
     use snail_hub_core::usb::{UsbInfo, UsbState};
 

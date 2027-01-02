@@ -325,6 +325,17 @@ The models depict trademarks of the device manufacturer in order to represent th
 device faithfully. The licence grants no permission to use those marks in derivative
 works or to promote derived products without prior written permission.
 
+## Mocktail (optional Roblox VR companion package)
+
+The optional companion tarball (`snailxr-roblox-vr-<VERSION>-linux-x86_64.tar.gz`,
+built from `integrations/roblox-vr/` without vendoring Mocktail into the SnailXR
+repository) packages **Mocktail** (<https://github.com/komaruworld/mocktail>, branch
+`vr`, commit `eaebb866bc04e79562a1e5416dd6aaa7568f36cb`) with SnailXR's CMake overlays.
+
+Copyright 2026 Mocktail Project Authors. Licensed under the
+[Apache License 2.0](#apache-license-20). See `integrations/roblox-vr/THIRD_PARTY.md`
+for Mocktail's own submodules and runtime library notes.
+
 ## Fonts (Quest APK and Linux host)
 
 Latin-1 subsets of these fonts are embedded in the user interface. All of them are
