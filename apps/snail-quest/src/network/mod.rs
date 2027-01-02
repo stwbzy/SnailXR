@@ -2562,6 +2562,7 @@ where
                                 .iter()
                                 .map(|source| DesktopMonitor {
                                     id: source.id,
+                                    kind: source.kind,
                                     name: source.name.to_owned(),
                                     width: source.width,
                                     height: source.height,

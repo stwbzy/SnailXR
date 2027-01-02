@@ -67,6 +67,42 @@ fn fill_clipped_progress(canvas: &mut Canvas, rect: Rect, radius: f32, fill_w: f
     canvas.set_clip(prev);
 }
 
+/// Paints Standable's iconic colored emblem (white figure with blue top-left and
+/// green bottom-right edges) centered inside a circular monitor-bar chip.
+fn draw_standable_logo(canvas: &mut Canvas, center: Point, size: f32) {
+    let origin = Point::new(center.x - size * 0.5, center.y - size * 0.5);
+    let draw_shape = |canvas: &mut Canvas, dx: f32, dy: f32, grow: f32, color: Color| {
+        let pt =
+            |nx: f32, ny: f32| Point::new(origin.x + nx * size + dx, origin.y + ny * size + dy);
+        let limb_w = size * 0.215 + grow * 2.0;
+        let head_r = size * 0.165 + grow;
+        // Head circle (top-right)
+        canvas.fill_circle(pt(0.755, 0.215), head_r, color);
+        // Raised left arm (top-left -> chest)
+        canvas.line(pt(0.325, 0.195), pt(0.575, 0.445), limb_w, color);
+        // Left leg (chest -> bottom-left)
+        canvas.line(pt(0.535, 0.465), pt(0.195, 0.785), limb_w, color);
+        // Right leg (chest -> bottom-right)
+        canvas.line(pt(0.560, 0.455), pt(0.805, 0.680), limb_w, color);
+        // Vertical stand trunk (center -> flat bottom)
+        let trunk_w = limb_w * 0.98;
+        let trunk_x = origin.x + 0.525 * size + dx - trunk_w * 0.5;
+        let trunk_y = origin.y + 0.535 * size + dy;
+        let trunk_h = (0.395 * size + grow).max(1.0);
+        canvas.fill_rect(Rect::new(trunk_x, trunk_y, trunk_w, trunk_h), color);
+    };
+
+    let border = (size * 0.042).max(1.0);
+    let green = Color::rgb(35, 166, 14);
+    let blue = Color::rgb(24, 126, 214);
+    let body = Color::rgb(232, 235, 240);
+
+    // Subtle bottom-right green edge, top-left blue edge, clean light figure on top.
+    draw_shape(canvas, size * 0.036, size * 0.038, border, green);
+    draw_shape(canvas, -size * 0.034, -size * 0.022, border, blue);
+    draw_shape(canvas, 0.0, 0.0, 0.0, body);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_rail_contents(
     canvas: &mut Canvas,
@@ -77,6 +113,7 @@ fn paint_rail_contents(
     right_pill: Rect,
     divider: Option<Rect>,
     monitors: &[(Rect, u32, usize, bool)],
+    standable_btn: Option<(Rect, u32, bool)>,
     keyboard_btn: Rect,
     gamepad_btn: Rect,
     anchor_valve: Rect,
@@ -108,7 +145,16 @@ fn paint_rail_contents(
         );
     }
 
-    if state.loading && monitors.is_empty() {
+    if let Some((rect, id, active)) = standable_btn {
+        let act = ToolbarAction::SelectMonitor(id);
+        let hovered = state.hovered == Some(ToolbarHover::Action(act));
+        let pressed = state.pressed == Some(act);
+        let btn_r = vision::press_inset(rect, pressed);
+        let _ = vision::pill(canvas, btn_r, active, hovered || pressed);
+        draw_standable_logo(canvas, btn_r.center(), 24.0);
+    }
+
+    if state.loading && monitors.is_empty() && standable_btn.is_none() {
         canvas.fill_circle(
             Point::new(left_pill.x + 20.0, left_pill.center().y),
             5.5,
@@ -484,6 +530,8 @@ pub(crate) fn paint_atlas(
         a_right,
         a_div,
         &a_mons,
+        g.standable_btn
+            .map(|(r, id, on)| (shift_rect(r, r_dx, r_dy), id, on)),
         shift_rect(g.keyboard_btn, r_dx, r_dy),
         shift_rect(g.gamepad_btn, r_dx, r_dy),
         shift_rect(g.anchor_valve, r_dx, r_dy),
@@ -635,6 +683,7 @@ pub(crate) fn paint(fonts: &mut Fonts, state: &ToolbarState) -> Canvas {
         g.right_pill,
         g.divider,
         &g.monitors,
+        g.standable_btn,
         g.keyboard_btn,
         g.gamepad_btn,
         g.anchor_valve,
@@ -768,6 +817,41 @@ mod tests {
 
         if let Ok(dir) = std::env::var("SNAIL_DUMP_VISION_RGBA_DIR") {
             let _ = std::fs::create_dir_all(&dir);
+            let standable_id = 0x5354_414E;
+            let standable_idle = ToolbarState {
+                monitors: vec![(1, "HDMI-A-1".into()), (2, "DP-1".into())],
+                standable_source_id: Some(standable_id),
+                active_source: Some(1),
+                gamepad_available: true,
+                reveal_step: REVEAL_STEPS,
+                language: Language::Spanish,
+                ..ToolbarState::default()
+            };
+            let standable_active = ToolbarState {
+                active_source: Some(standable_id),
+                ..standable_idle.clone()
+            };
+            let standable_hover = ToolbarState {
+                hovered: Some(ToolbarHover::Action(ToolbarAction::SelectMonitor(
+                    standable_id,
+                ))),
+                ..standable_idle.clone()
+            };
+            let st_idle_c = render_case(&mut fonts, standable_idle, 0.0, 0.0);
+            let st_active_c = render_case(&mut fonts, standable_active, 0.0, 0.0);
+            let st_hover_c = render_case(&mut fonts, standable_hover, 0.0, 0.0);
+            let _ = std::fs::write(
+                format!("{dir}/toolbar_standable_idle.rgba"),
+                vision::encode_rgba_dump(&st_idle_c),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/toolbar_standable_hover.rgba"),
+                vision::encode_rgba_dump(&st_hover_c),
+            );
+            let _ = std::fs::write(
+                format!("{dir}/toolbar_standable_active.rgba"),
+                vision::encode_rgba_dump(&st_active_c),
+            );
             let _ = std::fs::write(
                 format!("{dir}/toolbar_gp_off.rgba"),
                 vision::encode_rgba_dump(&four_off_canvas),

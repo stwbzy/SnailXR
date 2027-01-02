@@ -158,13 +158,29 @@ pub const VREvent_TrackedDeviceDeactivated: EVREventType = 101;
 pub const VREvent_TrackedDeviceUpdated: EVREventType = 102;
 pub const VREvent_TrackedDeviceUserInteractionStarted: EVREventType = 103;
 pub const VREvent_TrackedDeviceUserInteractionEnded: EVREventType = 104;
+pub const VREvent_MouseMove: EVREventType = 300;
+pub const VREvent_MouseButtonDown: EVREventType = 301;
+pub const VREvent_MouseButtonUp: EVREventType = 302;
+pub const VREvent_ScrollDiscrete: EVREventType = 305;
+pub const VREvent_ScrollSmooth: EVREventType = 307;
 pub const VREvent_IpdChanged: EVREventType = 400;
+pub const VREvent_OverlayShown: EVREventType = 500;
+pub const VREvent_OverlayHidden: EVREventType = 501;
+pub const VREvent_DashboardActivated: EVREventType = 502;
+pub const VREvent_DashboardDeactivated: EVREventType = 503;
 pub const VREvent_Quit: EVREventType = 700;
 pub const VREvent_ProcessQuit: EVREventType = 701;
 pub const VREvent_SeatedZeroPoseReset: EVREventType = 804;
 pub const VREvent_StandingZeroPoseReset: EVREventType = 808;
 pub const VREvent_SteamVRSectionSettingChanged: EVREventType = 857;
+pub const VREvent_KeyboardClosed: EVREventType = 1200;
+pub const VREvent_KeyboardCharInput: EVREventType = 1201;
+pub const VREvent_KeyboardDone: EVREventType = 1202;
 pub const VREvent_Input_BindingsLoaded: EVREventType = 1700;
+
+pub const VRMouseButton_Left: u32 = 0x0001;
+pub const VRMouseButton_Right: u32 = 0x0002;
+pub const VRMouseButton_Middle: u32 = 0x0004;
 
 pub type EVRSubmitFlags = i32;
 pub const Submit_Default: EVRSubmitFlags = 0x00;
@@ -535,6 +551,77 @@ pub struct VREvent_t {
     pub trackedDeviceIndex: TrackedDeviceIndex_t,
     pub eventAgeSeconds: f32,
     pub data: VREvent_Data_t,
+}
+
+impl std::fmt::Debug for VREvent_t {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let et = self.eventType;
+        let dev = self.trackedDeviceIndex;
+        let age = self.eventAgeSeconds;
+        f.debug_struct("VREvent_t")
+            .field("eventType", &et)
+            .field("trackedDeviceIndex", &dev)
+            .field("eventAgeSeconds", &age)
+            .finish()
+    }
+}
+
+impl VREvent_t {
+    pub fn mouse(event_type: EVREventType, x: f32, y: f32, button: u32) -> Self {
+        let mut raw = [0_u8; 48];
+        raw[0..4].copy_from_slice(&x.to_le_bytes());
+        raw[4..8].copy_from_slice(&y.to_le_bytes());
+        raw[8..12].copy_from_slice(&button.to_le_bytes());
+        Self {
+            eventType: event_type as u32,
+            trackedDeviceIndex: K_TRACKED_DEVICE_INDEX_HMD,
+            eventAgeSeconds: 0.0,
+            data: VREvent_Data_t { raw },
+        }
+    }
+
+    pub fn scroll(event_type: EVREventType, xdelta: f32, ydelta: f32) -> Self {
+        let mut raw = [0_u8; 48];
+        raw[0..4].copy_from_slice(&xdelta.to_le_bytes());
+        raw[4..8].copy_from_slice(&ydelta.to_le_bytes());
+        // `viewportscale = 1.0` at offset 12 (`VREvent_Scroll_t`).
+        raw[12..16].copy_from_slice(&1.0_f32.to_le_bytes());
+        Self {
+            eventType: event_type as u32,
+            trackedDeviceIndex: K_TRACKED_DEVICE_INDEX_HMD,
+            eventAgeSeconds: 0.0,
+            data: VREvent_Data_t { raw },
+        }
+    }
+
+    pub fn overlay(event_type: EVREventType, overlay_handle: VROverlayHandle_t) -> Self {
+        let mut raw = [0_u8; 48];
+        raw[0..8].copy_from_slice(&overlay_handle.to_le_bytes());
+        Self {
+            eventType: event_type as u32,
+            trackedDeviceIndex: K_TRACKED_DEVICE_INDEX_HMD,
+            eventAgeSeconds: 0.0,
+            data: VREvent_Data_t { raw },
+        }
+    }
+
+    pub fn keyboard(
+        event_type: EVREventType,
+        mut bytes: [u8; 8],
+        overlay_handle: VROverlayHandle_t,
+    ) -> Self {
+        // OpenVR `VREvent_Keyboard_t::cNewInput[8]` is 7 bytes of UTF-8 + NUL terminator.
+        bytes[7] = 0;
+        let mut raw = [0_u8; 48];
+        raw[0..8].copy_from_slice(&bytes);
+        raw[16..24].copy_from_slice(&overlay_handle.to_le_bytes());
+        Self {
+            eventType: event_type as u32,
+            trackedDeviceIndex: K_TRACKED_DEVICE_INDEX_HMD,
+            eventAgeSeconds: 0.0,
+            data: VREvent_Data_t { raw },
+        }
+    }
 }
 
 #[repr(C)]

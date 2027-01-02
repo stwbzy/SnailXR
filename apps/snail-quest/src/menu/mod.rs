@@ -3758,7 +3758,11 @@ impl MenuOverlay {
         let view = self.desktop.as_ref().map(|desktop| desktop.view());
         let workspaces = view
             .as_ref()
-            .filter(|view| self.workspace_dock_enabled && view.workspaces_available)
+            .filter(|view| {
+                self.workspace_dock_enabled
+                    && view.workspaces_available
+                    && !view.is_standable_active()
+            })
             .map(|view| view.workspaces.as_slice())
             .unwrap_or_default();
         let cards = workspace_dock::layout(workspaces);
@@ -4121,8 +4125,18 @@ impl MenuOverlay {
         let view = self.desktop.as_ref().map(|d| d.view());
         let monitors = view
             .as_ref()
-            .map(|v| v.monitors.iter().map(|m| (m.id, m.name.clone())).collect())
+            .map(|v| {
+                v.monitors
+                    .iter()
+                    .filter(|m| !m.is_standable())
+                    .map(|m| (m.id, m.name.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
+        let standable_source_id = view
+            .as_ref()
+            .and_then(|v| v.standable_source())
+            .map(|m| m.id);
         let active_source = view
             .as_ref()
             .and_then(|v| v.showing.or(v.active_source))
@@ -4135,6 +4149,7 @@ impl MenuOverlay {
         let pressed = self.toolbar_pressed[RIGHT].or(self.toolbar_pressed[LEFT]);
         desktop_toolbar::ToolbarState {
             monitors,
+            standable_source_id,
             active_source,
             keyboard_visible: self.keyboard_presence.is_showing_or_shown(),
             gamepad_mode: self.gamepad_mode,

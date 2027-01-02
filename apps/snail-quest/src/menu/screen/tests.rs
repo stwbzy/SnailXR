@@ -334,6 +334,7 @@ fn desktop_session(showing: Option<u32>) -> MenuModel {
     let mut model = streaming_with_settings();
     let monitor = |id, name: &str, width, height| crate::desktop::DesktopMonitor {
         id,
+        kind: snail_protocol::SourceKind::Monitor,
         name: name.into(),
         width,
         height,

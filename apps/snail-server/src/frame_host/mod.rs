@@ -54,6 +54,7 @@ use snail_timing::{
 };
 
 use crate::control::CodecPreference;
+use crate::dashboard_overlay::DashboardOverlayHub;
 use crate::desktop::{
     CaptureTargets, DesktopCapture, DesktopFrame, DesktopLink, DesktopOverlayState,
 };
@@ -1186,6 +1187,10 @@ pub struct DesktopHostConfig {
     pub link: Arc<DesktopLink>,
     /// Grace window after a VR client disconnects before switching to desktop.
     pub vr_disconnect_grace: Duration,
+    /// Optional local socket (`dashboard.sock`) for OpenVR dashboard overlays (Standable).
+    pub dashboard_socket: Option<PathBuf>,
+    /// Optional shared hub connecting dashboard overlays with pointer/scroll/keyboard routing.
+    pub dashboard_hub: Option<Arc<DashboardOverlayHub>>,
 }
 
 /// How often the frame budget reads the headset's decode time and is reported.
@@ -2574,7 +2579,12 @@ fn run_frame_host_worker(
     let mut compose_errors = FrameErrorLog::default();
     let mut image_errors = FrameErrorLog::default();
     let mut desktop = config.desktop.as_ref().map(|desktop| {
-        DesktopCapture::new(desktop.capture_socket.clone(), Arc::clone(&desktop.link))
+        let cap = DesktopCapture::new(desktop.capture_socket.clone(), Arc::clone(&desktop.link));
+        if let (Some(sock), Some(hub)) = (&desktop.dashboard_socket, &desktop.dashboard_hub) {
+            cap.with_dashboard(sock.clone(), Arc::clone(hub))
+        } else {
+            cap
+        }
     });
     let mut mode = HostMode::Immersive;
     let mut immersive = ImmersiveTarget {

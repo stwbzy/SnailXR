@@ -1126,7 +1126,7 @@ vr_methods! {
         })
     }
     fn IsOverlayVisible(state: &VrClientState, h: VROverlayHandle_t) -> bool {
-        with_overlay(state, h, |ov| Ok(ov.visible)).unwrap_or(false)
+        with_overlay(state, h, |ov| Ok(ov.is_visible_effective())).unwrap_or(false)
     }
     fn GetTransformForOverlayCoordinates(_state: &VrClientState, _h: VROverlayHandle_t, _o: ETrackingUniverseOrigin, _c: HmdVector2_t, m: *mut HmdMatrix34_t) -> EVROverlayError {
         if !m.is_null() {
@@ -1147,7 +1147,33 @@ vr_methods! {
         }
         VROverlayError_RequestFailed
     }
-    fn PollNextOverlayEvent(_state: &VrClientState, _h: VROverlayHandle_t, _e: *mut VREvent_t, _cb: u32) -> bool { false }
+    fn PollNextOverlayEvent(state: &VrClientState, h: VROverlayHandle_t, e: *mut VREvent_t, cb: u32) -> bool {
+        if e.is_null() || cb == 0 {
+            return false;
+        }
+        let evt = {
+            let Ok(mut store) = state.overlays.lock() else {
+                return false;
+            };
+            let Ok(ov) = store.get_mut(h) else {
+                return false;
+            };
+            ov.poll_event()
+        };
+        let Some(evt) = evt else {
+            return false;
+        };
+        let copy_len = (cb as usize).min(std::mem::size_of::<VREvent_t>());
+        // SAFETY: `e` is non-null writable caller buffer of at least `cb` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&evt as *const VREvent_t).cast::<u8>(),
+                e.cast::<u8>(),
+                copy_len,
+            );
+        }
+        true
+    }
     fn GetOverlayInputMethod(state: &VrClientState, h: VROverlayHandle_t, m: *mut VROverlayInputMethod) -> EVROverlayError {
         if m.is_null() {
             return VROverlayError_InvalidParameter;
@@ -1178,10 +1204,14 @@ vr_methods! {
         }
         // SAFETY: `v` checked non-null.
         let scale = unsafe { *v };
-        with_overlay_mut(state, h, false, |ov| {
+        let res = with_overlay_mut(state, h, false, |ov| {
             ov.mouse_scale = scale;
             VROverlayError_None
-        })
+        });
+        if res == VROverlayError_None {
+            state.notify_dashboard_metadata_changed(h);
+        }
+        res
     }
     fn ComputeOverlayIntersection(_state: &VrClientState, _h: VROverlayHandle_t, _p: *const c_void, _r: *mut c_void) -> bool { false }
     fn IsHoverTargetOverlay(_state: &VrClientState, _h: VROverlayHandle_t) -> bool { false }
@@ -1263,27 +1293,29 @@ vr_methods! {
         };
         // SAFETY: name pointer when non-null is NUL-terminated.
         let name = unsafe { c_str_opt(pchOverlayName) }.unwrap_or(key);
-        let Ok(mut store) = state.overlays.lock() else {
-            return VROverlayError_InvalidHandle;
-        };
-        let main_h = match store.create(K_INVALID_OVERLAY_HANDLE, key, name) {
-            Ok(h) => h,
-            Err(e) => return e,
-        };
-        let thumb_key = format!("{key}.thumb");
-        let thumb_h = match store.create(main_h, &thumb_key, name) {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = store.destroy(main_h);
-                return e;
+        match state.create_dashboard_overlay(key, name) {
+            Ok((main_h, thumb_h)) => {
+                if !pMainHandle.is_null() { unsafe { *pMainHandle = main_h }; }
+                if !pThumbHandle.is_null() { unsafe { *pThumbHandle = thumb_h }; }
+                VROverlayError_None
             }
-        };
-        if !pMainHandle.is_null() { unsafe { *pMainHandle = main_h }; }
-        if !pThumbHandle.is_null() { unsafe { *pThumbHandle = thumb_h }; }
-        VROverlayError_None
+            Err(e) => e,
+        }
     }
-    fn IsDashboardVisible(_state: &VrClientState) -> bool { false }
-    fn IsActiveDashboardOverlay(_state: &VrClientState, _h: VROverlayHandle_t) -> bool { false }
+    fn IsDashboardVisible(state: &VrClientState) -> bool {
+        state
+            .overlays
+            .lock()
+            .map(|s| s.is_dashboard_visible())
+            .unwrap_or(false)
+    }
+    fn IsActiveDashboardOverlay(state: &VrClientState, h: VROverlayHandle_t) -> bool {
+        state
+            .overlays
+            .lock()
+            .map(|s| s.is_active_dashboard_overlay(h))
+            .unwrap_or(false)
+    }
     fn SetDashboardOverlaySceneProcess(_state: &VrClientState, _h: VROverlayHandle_t, _pid: u32) -> EVROverlayError { VROverlayError_None }
     fn GetDashboardOverlaySceneProcess(_state: &VrClientState, _h: VROverlayHandle_t, pid: *mut u32) -> EVROverlayError {
         if !pid.is_null() { unsafe { *pid = std::process::id() }; }

@@ -1286,6 +1286,9 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     let desktop_link = capture_socket
         .as_ref()
         .map(|_| Arc::new(snail_server::DesktopLink::default()));
+    let dashboard_hub = Arc::new(snail_server::DashboardOverlayHub::new());
+    let dashboard_socket =
+        PathBuf::from(&pose_socket).with_file_name(snail_local_ipc::DASHBOARD_SOCKET_NAME);
     let ssw_record = ssw_record_dir.map(|dir| SswRecordRequest {
         dir,
         seconds: ssw_record_seconds,
@@ -1624,6 +1627,8 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
                     capture_socket: socket.clone(),
                     link: Arc::clone(link),
                     vr_disconnect_grace: snail_server::DEFAULT_VR_DISCONNECT_GRACE,
+                    dashboard_socket: Some(dashboard_socket.clone()),
+                    dashboard_hub: Some(Arc::clone(&dashboard_hub)),
                 }),
             streamers: streamers_link.clone(),
         },
@@ -1732,9 +1737,11 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
     // already exposes a sink before `driver_standable.so` initializes miniaudio
     // (otherwise `pa_channel_map_init_extend` aborts with 0 channels).
     let standable_bridge = snail_server::standable::standable_enabled().then(|| {
-        snail_server::standable::StandableBridge::start_gated(
+        snail_server::standable::StandableBridge::start_gated_with_ui(
             Arc::clone(&pose_slot),
             Arc::clone(&body_gate),
+            desktop_link.clone(),
+            Some(Arc::clone(&dashboard_hub)),
         )
     });
     if let Some(bridge) = &standable_bridge {
@@ -1745,7 +1752,8 @@ fn run_zero_copy(options: ZeroCopyOptions, executable: &str) -> Result<(), Strin
         .with_settings(session_settings)
         .with_body(Arc::clone(&body_control))
         .with_tracking(Arc::clone(&tracking_control))
-        .with_events(events.clone());
+        .with_events(events.clone())
+        .with_dashboard(Arc::clone(&dashboard_hub));
     if let Some(link) = &desktop_link {
         server = server.with_desktop(Arc::clone(link));
     }

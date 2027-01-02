@@ -223,6 +223,7 @@ pub(super) fn session(source: u8) -> MenuModel {
     model.desktop.view.monitors = vec![
         DesktopMonitor {
             id: 81,
+            kind: snail_protocol::SourceKind::Monitor,
             name: "DP-1".to_owned(),
             width: 2_560,
             height: 1_440,
@@ -230,6 +231,7 @@ pub(super) fn session(source: u8) -> MenuModel {
         },
         DesktopMonitor {
             id: 82,
+            kind: snail_protocol::SourceKind::Monitor,
             name: "HDMI-A-1".to_owned(),
             width: 1_920,
             height: 1_080,

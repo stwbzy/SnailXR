@@ -242,6 +242,14 @@ type AcquiredSlot = (
     Vec<UnregisterImageMsg>,
 );
 
+struct StagingReadback {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    capacity: u64,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
 /// Borrowed app-owned Vulkan device context providing zero-copy DMA-BUF image
 /// allocation, direct `SYNC_FD` handoff, and bounded LRU copy/resolve export pools.
 pub struct VulkanExportContext {
@@ -263,11 +271,21 @@ pub struct VulkanExportContext {
     cmd_pool: vk::CommandPool,
     main_slots: Vec<ExportSlot>,
     aux_slots: Vec<ExportSlot>,
+    staging: Option<StagingReadback>,
     tick: u64,
 }
 
 impl Drop for VulkanExportContext {
     fn drop(&mut self) {
+        if let Some(st) = self.staging.take() {
+            // SAFETY: staging resources belong to this context on borrowed `self.device`.
+            unsafe {
+                let _ = self.device.wait_for_fences(&[st.fence], true, 500_000_000);
+                self.device.destroy_fence(st.fence, None);
+                self.device.destroy_buffer(st.buffer, None);
+                self.device.free_memory(st.memory, None);
+            }
+        }
         for slot in self.main_slots.drain(..).chain(self.aux_slots.drain(..)) {
             // SAFETY: caller drops context after stopping submissions; wait each slot fence
             // cleanly rather than calling `device_wait_idle` on a shared app `VkDevice`.
@@ -370,6 +388,7 @@ impl VulkanExportContext {
             cmd_pool,
             main_slots: Vec::with_capacity(MAX_MAIN_EXPORT_SLOTS),
             aux_slots: Vec::with_capacity(MAX_AUX_EXPORT_SLOTS),
+            staging: None,
             tick: 0,
         })
     }
@@ -441,6 +460,227 @@ impl VulkanExportContext {
             .or_else(|| {
                 (0..self.mem_props.memory_type_count).find(|&idx| type_bits & (1 << idx) != 0)
             })
+    }
+
+    fn find_host_visible_memory_type(&self, type_bits: u32) -> Option<u32> {
+        let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        (0..self.mem_props.memory_type_count)
+            .find(|&idx| {
+                type_bits & (1 << idx) != 0
+                    && self.mem_props.memory_types[idx as usize]
+                        .property_flags
+                        .contains(wanted | vk::MemoryPropertyFlags::HOST_CACHED)
+            })
+            .or_else(|| {
+                (0..self.mem_props.memory_type_count).find(|&idx| {
+                    type_bits & (1 << idx) != 0
+                        && self.mem_props.memory_types[idx as usize]
+                            .property_flags
+                            .contains(wanted)
+                })
+            })
+    }
+
+    /// Reads back a 4-byte-per-pixel overlay image (`TRANSFER_SRC_OPTIMAL`) into a tightly
+    /// packed top-down RGBA8 buffer via a cached host-visible staging `VkBuffer`.
+    ///
+    /// Used as a safe fallback for background OpenVR dashboard apps (e.g. D3D11/DXVK apps
+    /// that created their `VkDevice` before `VR_Init`) when `vkGetMemoryFdKHR` is absent.
+    pub fn readback_rgba(
+        &mut self,
+        src_image: vk::Image,
+        src_array_layer: u32,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+    ) -> Result<Vec<u8>, String> {
+        if src_image == vk::Image::null() || width == 0 || height == 0 {
+            return Err("invalid source image or zero extent".into());
+        }
+        let swizzle_bgra = match format {
+            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => false,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => true,
+            other => return Err(format!("unsupported readback VkFormat: {other:?}")),
+        };
+        let byte_len = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "readback size overflow".to_string())?;
+        if byte_len > snail_local_ipc::MAX_RAW_UPLOAD_BYTES {
+            return Err("readback image exceeds raw upload limit".into());
+        }
+
+        let need_alloc = self
+            .staging
+            .as_ref()
+            .is_none_or(|st| st.capacity < byte_len);
+        if need_alloc {
+            if let Some(old) = self.staging.take() {
+                // SAFETY: wait fence before releasing old staging buffer.
+                unsafe {
+                    let _ = self.device.wait_for_fences(&[old.fence], true, 500_000_000);
+                    self.device.destroy_fence(old.fence, None);
+                    self.device.free_command_buffers(self.cmd_pool, &[old.cmd]);
+                    self.device.destroy_buffer(old.buffer, None);
+                    self.device.free_memory(old.memory, None);
+                }
+            }
+            let buf_info = vk::BufferCreateInfo::default()
+                .size(byte_len)
+                .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            // SAFETY: valid buffer creation on borrowed `self.device`.
+            let buffer = unsafe { self.device.create_buffer(&buf_info, None) }
+                .map_err(|e| format!("create staging buffer: {e:?}"))?;
+            let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+            let Some(mem_type) = self.find_host_visible_memory_type(req.memory_type_bits) else {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err("no host-visible coherent Vulkan memory type".into());
+            };
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type);
+            let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+                Ok(m) => m,
+                Err(e) => {
+                    unsafe { self.device.destroy_buffer(buffer, None) };
+                    return Err(format!("allocate staging memory: {e:?}"));
+                }
+            };
+            if let Err(e) = unsafe { self.device.bind_buffer_memory(buffer, memory, 0) } {
+                unsafe {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(format!("bind staging buffer: {e:?}"));
+            }
+            let cmd = match unsafe {
+                self.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.cmd_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+            } {
+                Ok(mut v) => v.pop().unwrap(),
+                Err(e) => {
+                    unsafe {
+                        self.device.destroy_buffer(buffer, None);
+                        self.device.free_memory(memory, None);
+                    }
+                    return Err(format!("alloc staging cmd: {e:?}"));
+                }
+            };
+            let fence = match unsafe {
+                self.device.create_fence(
+                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                    None,
+                )
+            } {
+                Ok(f) => f,
+                Err(e) => {
+                    unsafe {
+                        self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+                        self.device.destroy_buffer(buffer, None);
+                        self.device.free_memory(memory, None);
+                    }
+                    return Err(format!("create staging fence: {e:?}"));
+                }
+            };
+            self.staging = Some(StagingReadback {
+                buffer,
+                memory,
+                capacity: byte_len,
+                cmd,
+                fence,
+            });
+        }
+
+        let st = self.staging.as_ref().unwrap();
+        // SAFETY: staging buffer & sync objects are owned by `self` and waited synchronously below.
+        unsafe {
+            self.device
+                .wait_for_fences(&[st.fence], true, 500_000_000)
+                .map_err(|e| format!("wait staging fence: {e:?}"))?;
+            self.device
+                .reset_fences(&[st.fence])
+                .map_err(|e| format!("reset staging fence: {e:?}"))?;
+            self.device
+                .reset_command_buffer(st.cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("reset staging cmd: {e:?}"))?;
+            self.device
+                .begin_command_buffer(
+                    st.cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| format!("begin staging cmd: {e:?}"))?;
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(0)
+                        .base_array_layer(src_array_layer)
+                        .layer_count(1),
+                )
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                });
+            self.device.cmd_copy_image_to_buffer(
+                st.cmd,
+                src_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                st.buffer,
+                &[region],
+            );
+            let mem_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ);
+            self.device.cmd_pipeline_barrier(
+                st.cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[mem_barrier],
+                &[],
+                &[],
+            );
+            self.device
+                .end_command_buffer(st.cmd)
+                .map_err(|e| format!("end staging cmd: {e:?}"))?;
+            let cmds = [st.cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            self.device
+                .queue_submit(self.queue, &[submit], st.fence)
+                .map_err(|e| format!("submit staging readback: {e:?}"))?;
+            self.device
+                .wait_for_fences(&[st.fence], true, 1_000_000_000)
+                .map_err(|e| format!("wait staging readback: {e:?}"))?;
+            let ptr = self
+                .device
+                .map_memory(st.memory, 0, byte_len, vk::MemoryMapFlags::empty())
+                .map_err(|e| format!("map staging memory: {e:?}"))?;
+            let src = std::slice::from_raw_parts(ptr.cast::<u8>(), byte_len as usize);
+            let mut out = vec![0_u8; byte_len as usize];
+            if swizzle_bgra {
+                for i in (0..out.len()).step_by(4) {
+                    out[i] = src[i + 2];
+                    out[i + 1] = src[i + 1];
+                    out[i + 2] = src[i];
+                    out[i + 3] = src[i + 3];
+                }
+            } else {
+                out.copy_from_slice(src);
+            }
+            self.device.unmap_memory(st.memory);
+            Ok(out)
+        }
     }
 
     fn candidate_single_plane_modifiers(

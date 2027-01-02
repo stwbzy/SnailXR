@@ -337,6 +337,7 @@ pub(crate) enum ToolbarHover {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ToolbarState {
     pub monitors: Vec<(u32, String)>,
+    pub standable_source_id: Option<u32>,
     pub active_source: Option<u32>,
     pub keyboard_visible: bool,
     pub gamepad_mode: bool,
@@ -361,6 +362,7 @@ impl Default for ToolbarState {
     fn default() -> Self {
         Self {
             monitors: Vec::new(),
+            standable_source_id: None,
             active_source: None,
             keyboard_visible: false,
             gamepad_mode: false,
@@ -388,6 +390,7 @@ impl ToolbarState {
     pub(crate) fn atlas_state(&self) -> ToolbarAtlasState {
         ToolbarAtlasState {
             monitors: self.monitors.clone(),
+            standable_source_id: self.standable_source_id,
             active_source: self.active_source,
             keyboard_visible: self.keyboard_visible,
             gamepad_mode: self.gamepad_mode,
@@ -411,6 +414,7 @@ impl ToolbarState {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ToolbarAtlasState {
     pub monitors: Vec<(u32, String)>,
+    pub standable_source_id: Option<u32>,
     pub active_source: Option<u32>,
     pub keyboard_visible: bool,
     pub gamepad_mode: bool,
@@ -432,6 +436,7 @@ impl From<&ToolbarAtlasState> for ToolbarState {
     fn from(s: &ToolbarAtlasState) -> Self {
         Self {
             monitors: s.monitors.clone(),
+            standable_source_id: s.standable_source_id,
             active_source: s.active_source,
             keyboard_visible: s.keyboard_visible,
             gamepad_mode: s.gamepad_mode,
@@ -473,6 +478,7 @@ pub(super) struct ToolbarGeometry {
     pub divider: Option<Rect>,
     pub close_center: Point,
     pub monitors: Vec<(Rect, u32, usize, bool)>,
+    pub standable_btn: Option<(Rect, u32, bool)>,
     pub keyboard_btn: Rect,
     pub gamepad_btn: Rect,
     pub anchor_valve: Rect,
@@ -509,10 +515,11 @@ pub(super) fn geometry_for_floats(
     let cy = rail_y + RAIL_H * 0.5;
 
     let mon_count = state.monitors.len().min(MAX_VISIBLE_MONITORS);
+    let chip_count = mon_count + usize::from(state.standable_source_id.is_some());
     let mon_chip_w = 40.0_f32;
     let mon_gap = 6.0_f32;
-    let mon_section_w = if mon_count > 0 {
-        mon_count as f32 * mon_chip_w + (mon_count - 1) as f32 * mon_gap + 18.0
+    let mon_section_w = if chip_count > 0 {
+        chip_count as f32 * mon_chip_w + (chip_count - 1) as f32 * mon_gap + 18.0
     } else if state.loading {
         34.0
     } else {
@@ -559,7 +566,14 @@ pub(super) fn geometry_for_floats(
         x = rect.right() + mon_gap;
     }
 
-    let divider = if mon_count > 0 {
+    let standable_btn = state.standable_source_id.map(|sid| {
+        let active = state.active_source == Some(sid);
+        let rect = Rect::new(x, cy - 20.0, mon_chip_w, 40.0);
+        x = rect.right() + mon_gap;
+        (rect, sid, active)
+    });
+
+    let divider = if chip_count > 0 {
         let d = Rect::new(x - mon_gap + 8.0, cy - 12.0, 1.5, 24.0);
         x = d.right() + 8.5;
         Some(d)
@@ -675,6 +689,7 @@ pub(super) fn geometry_for_floats(
         divider,
         close_center,
         monitors,
+        standable_btn,
         keyboard_btn,
         gamepad_btn,
         anchor_valve,
@@ -841,6 +856,11 @@ fn hit_test_floats(
 
     // Main Valve Rail controls.
     for (rect, id, _, _) in g.monitors {
+        if rect.contains(pt) {
+            return Some(ToolbarHover::Action(ToolbarAction::SelectMonitor(id)));
+        }
+    }
+    if let Some((rect, id, _)) = g.standable_btn {
         if rect.contains(pt) {
             return Some(ToolbarHover::Action(ToolbarAction::SelectMonitor(id)));
         }
@@ -1711,5 +1731,34 @@ mod tests {
                 "{appearance:?} corner should stay clear"
             );
         }
+    }
+
+    #[test]
+    fn standable_chip_appears_only_when_present_and_hits_select_monitor() {
+        let sid = 0x5354_414E;
+        let without = ToolbarState {
+            monitors: vec![(1, "HDMI-A-1".into()), (2, "DP-1".into())],
+            standable_source_id: None,
+            active_source: Some(1),
+            reveal_step: REVEAL_STEPS,
+            ..ToolbarState::default()
+        };
+        assert!(geometry_for(&without).standable_btn.is_none());
+
+        let with = ToolbarState {
+            standable_source_id: Some(sid),
+            active_source: Some(sid),
+            ..without
+        };
+        let g = geometry_for(&with);
+        let (rect, id, active) = g.standable_btn.expect("standable chip present");
+        assert_eq!(id, sid);
+        assert!(active);
+        assert_eq!(g.monitors.len(), 2);
+        assert!(rect.x > g.monitors[1].0.right());
+        assert_eq!(
+            hit_test(&with, rect.center().x, rect.center().y),
+            Some(ToolbarHover::Action(ToolbarAction::SelectMonitor(sid)))
+        );
     }
 }

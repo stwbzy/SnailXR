@@ -37,6 +37,10 @@ use snail_protocol::{
     DesktopLayerConfig, Sequence, Source, SourceKind, MAX_SOURCES, MAX_SOURCE_NAME_BYTES,
 };
 
+use crate::dashboard_overlay::{
+    DashboardOverlayHost, DashboardOverlayHub, STANDABLE_DEFAULT_SIZE, STANDABLE_SOURCE_ID,
+    STANDABLE_SOURCE_NAME,
+};
 use crate::desktop_layer::LayerMailbox;
 use crate::monitor_layout::MonitorLayout;
 
@@ -177,9 +181,14 @@ impl DesktopSource {
 
     /// Wire form for a `SourceList`.
     pub fn wire(&self) -> Source<'_> {
+        let kind = if self.id == STANDABLE_SOURCE_ID {
+            SourceKind::Window
+        } else {
+            SourceKind::Monitor
+        };
         Source {
             id: self.id,
-            kind: SourceKind::Monitor,
+            kind,
             width: self.width,
             height: self.height,
             refresh_millihz: self.refresh_millihz,
@@ -243,6 +252,9 @@ const RESTING_FPS: u16 = 24;
 
 #[derive(Debug, Default)]
 struct LinkState {
+    monitors: Vec<DesktopSource>,
+    standable_available: bool,
+    standable_size: Option<(u32, u32)>,
     listing: SourceListing,
     capture_method: CaptureMethod,
     requested: Option<u32>,
@@ -277,6 +289,47 @@ struct LinkState {
 }
 
 impl LinkState {
+    fn rebuild_listing(&mut self, mut active: Option<u32>) -> bool {
+        let mut sources = Vec::with_capacity(
+            self.monitors
+                .len()
+                .saturating_add(usize::from(self.standable_available))
+                .min(MAX_SOURCES),
+        );
+        let max_monitors = if self.standable_available {
+            MAX_SOURCES.saturating_sub(1)
+        } else {
+            MAX_SOURCES
+        };
+        sources.extend(self.monitors.iter().take(max_monitors).cloned());
+        if self.standable_available {
+            let (width, height) = self.standable_size.unwrap_or(STANDABLE_DEFAULT_SIZE);
+            sources.push(DesktopSource {
+                id: STANDABLE_SOURCE_ID,
+                width: width.max(64),
+                height: height.max(64),
+                refresh_millihz: 60_000,
+                name: STANDABLE_SOURCE_NAME.to_owned(),
+            });
+        } else {
+            if self.requested == Some(STANDABLE_SOURCE_ID) {
+                self.requested = self.monitors.first().map(|m| m.id);
+            }
+            if active == Some(STANDABLE_SOURCE_ID) {
+                active = self.monitors.first().map(|m| m.id);
+            }
+        }
+        let changed = self.listing.sources != sources || self.listing.active != active;
+        if changed {
+            self.listing = SourceListing {
+                revision: self.listing.revision.wrapping_add(1).max(1),
+                sources,
+                active,
+            };
+        }
+        changed
+    }
+
     fn apply_overlay(&mut self, overlay: DesktopOverlayState) {
         if self.overlay.visible != overlay.visible {
             crate::open_trace::visibility(overlay.visible);
@@ -549,15 +602,9 @@ impl DesktopLink {
     pub fn publish(&self, sources: Vec<DesktopSource>, active: Option<u32>) {
         let should_refresh = {
             let mut state = self.lock();
-            let changed = state.listing.sources != sources || state.listing.active != active;
-            if changed {
-                state.listing = SourceListing {
-                    revision: state.listing.revision.wrapping_add(1).max(1),
-                    sources,
-                    active,
-                };
-            }
-            let multi = state.listing.sources.len() > 1;
+            state.monitors = sources;
+            let changed = state.rebuild_listing(active);
+            let multi = state.monitors.len() > 1;
             let stale = state
                 .layout_updated_at
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
@@ -571,6 +618,47 @@ impl DesktopLink {
         if should_refresh {
             self.spawn_layout_refresh();
         }
+    }
+
+    /// Shows or hides the virtual Standable VR dashboard source in `SourceList`.
+    pub fn set_standable_available(&self, available: bool) {
+        let mut state = self.lock();
+        if state.standable_available == available {
+            return;
+        }
+        state.standable_available = available;
+        let active = state.listing.active;
+        state.rebuild_listing(active);
+    }
+
+    /// True while Standable is the active body tracking source and its panel is listed.
+    pub fn standable_available(&self) -> bool {
+        self.lock().standable_available
+    }
+
+    /// Updates the reported resolution of Standable's dashboard panel.
+    pub fn set_standable_size(&self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mut state = self.lock();
+        let next = Some((width, height));
+        if state.standable_size == next {
+            return;
+        }
+        state.standable_size = next;
+        if state.standable_available {
+            let active = state.listing.active;
+            state.rebuild_listing(active);
+        }
+    }
+
+    /// True when the headset's active virtual monitor source is Standable's VR panel.
+    pub fn is_standable_selected(&self) -> bool {
+        let state = self.lock();
+        state.standable_available
+            && (state.listing.active == Some(STANDABLE_SOURCE_ID)
+                || state.requested == Some(STANDABLE_SOURCE_ID))
     }
 
     /// Explicitly sets the multi-monitor pointer layout (used by tests or synchronous refresh).
@@ -772,13 +860,13 @@ pub struct CaptureTargets<'a> {
     pub layer: Option<&'a mut ZeroCopyVideoSession>,
 }
 
-enum LayerRegisterOutcome {
+pub(crate) enum LayerRegisterOutcome {
     Ok,
     LayerFailed(String),
 }
 
 impl CaptureTargets<'_> {
-    fn register(
+    pub(crate) fn register(
         &mut self,
         msg: &RegisterImageMsg,
         fd: std::os::fd::OwnedFd,
@@ -800,14 +888,14 @@ impl CaptureTargets<'_> {
         Ok(LayerRegisterOutcome::Ok)
     }
 
-    fn unregister(&mut self, image_id: u64) {
+    pub(crate) fn unregister(&mut self, image_id: u64) {
         let _ = self.main.unregister_image(image_id);
         if let Some(layer) = self.layer.as_deref_mut() {
             let _ = layer.unregister_image(image_id);
         }
     }
 
-    fn unregister_batch(&mut self, image_ids: &[u64]) {
+    pub(crate) fn unregister_batch(&mut self, image_ids: &[u64]) {
         let _ = self.main.unregister_images_batch(image_ids);
         if let Some(layer) = self.layer.as_deref_mut() {
             let _ = layer.unregister_images_batch(image_ids);
@@ -850,11 +938,26 @@ pub struct DesktopCapture {
     portal_dmabufs: HashMap<u64, PortalCachedDmaBuf>,
     /// Double-buffered Vulkan SHM upload pool when PipeWire delivers MemFd/MemPtr.
     shm_pool: Option<ShmUploadPool>,
+    /// OpenVR dashboard overlay host (`dashboard.sock`, e.g. Standable VR UI).
+    dashboard: Option<DashboardOverlayHost>,
+    /// Cached synthetic `OutputInfo` describing Standable's VR panel when selected.
+    standable_output: Option<OutputInfo>,
 }
 
 impl DesktopCapture {
     pub fn new(socket: PathBuf, link: std::sync::Arc<DesktopLink>) -> Self {
         Self::new_with_preference(socket, link, CaptureBackendPreference::from_env())
+    }
+
+    pub fn with_dashboard(
+        mut self,
+        socket: PathBuf,
+        hub: std::sync::Arc<DashboardOverlayHub>,
+    ) -> Self {
+        let host = DashboardOverlayHost::new(socket, hub);
+        self.standable_output = Some(host.output_info());
+        self.dashboard = Some(host);
+        self
     }
 
     pub fn new_with_preference(
@@ -886,6 +989,8 @@ impl DesktopCapture {
             portal_restore_token: None,
             portal_dmabufs: HashMap::new(),
             shm_pool: None,
+            dashboard: None,
+            standable_output: None,
         }
     }
 
@@ -901,10 +1006,12 @@ impl DesktopCapture {
         self.layer_import_failed.take()
     }
 
-    /// The monitor that desktop mode would stream, once the helper or portal
-    /// listed it.
+    /// The monitor (or virtual Standable dashboard panel) that desktop mode would stream.
     pub fn selected_output(&self) -> Option<&OutputInfo> {
         let id = self.selected?;
+        if id == STANDABLE_SOURCE_ID && self.link.standable_available() {
+            return self.standable_output.as_ref();
+        }
         self.listing
             .iter()
             .find(|output| output.crtc_id == id && output.active)
@@ -927,31 +1034,81 @@ impl DesktopCapture {
         session: &mut CaptureTargets<'_>,
         capture: Option<u16>,
     ) {
+        if let Some(requested) = self.link.take_request() {
+            let allow = requested != STANDABLE_SOURCE_ID || self.link.standable_available();
+            if allow && self.selected != Some(requested) {
+                self.selected = Some(requested);
+                self.start_retry_after = Instant::now();
+                self.latest = None;
+                self.publish();
+            }
+        }
+        if self.selected == Some(STANDABLE_SOURCE_ID) && !self.link.standable_available() {
+            self.selected = self
+                .listing
+                .iter()
+                .find(|output| output.active)
+                .map(|output| output.crtc_id);
+            self.latest = None;
+            self.publish();
+        }
+
+        let standable_selected =
+            self.selected == Some(STANDABLE_SOURCE_ID) && self.link.standable_available();
+        let showing_standable = standable_selected && capture.is_some();
+
+        if let Some(dash) = self.dashboard.as_mut() {
+            dash.poll(gpu, session, showing_standable);
+            if let Some(err) = dash.take_layer_import_failed() {
+                self.layer_import_failed = Some(err);
+            }
+            let out = dash.output_info();
+            self.link.set_standable_size(out.width, out.height);
+            self.standable_output = Some(out);
+            if showing_standable {
+                if let Some(frame) = dash.take_frame() {
+                    self.latest = Some(frame);
+                }
+            }
+        }
+
+        let monitor_capture = if standable_selected { None } else { capture };
         let decision = decide_capture_backend(
             self.preference,
             self.client.is_some(),
             self.kms_fallback_active,
             self.portal.is_some(),
-            capture.is_some(),
+            monitor_capture.is_some(),
         );
         match decision {
             BackendDecision::UsePortal => {
-                self.poll_portal(gpu, session, capture);
+                // Keep an already-open portal alive when Standable is selected so
+                // switching back to a monitor never re-prompts xdg-desktop-portal.
+                let portal_fps = if standable_selected {
+                    capture
+                } else {
+                    monitor_capture
+                };
+                self.poll_portal(gpu, session, portal_fps);
+                if standable_selected {
+                    // Discard monitor frames while Standable is showing.
+                    if self.dashboard.is_some() {
+                        // Latest was already populated from `dash.take_frame()` above only
+                        // if a new Standable frame arrived; portal frames must not replace it.
+                    }
+                }
             }
             BackendDecision::Idle => {
                 self.stop_portal(session);
             }
             BackendDecision::UseKms => {
-                self.poll_kms(gpu, session, capture);
-                // If KMS just failed (missing socket or NotPrivileged) while
-                // capture is actively requested in Auto mode, start Portal
-                // immediately on the same turn.
+                self.poll_kms(gpu, session, monitor_capture);
                 if self.preference == CaptureBackendPreference::Auto
                     && self.client.is_none()
                     && self.kms_fallback_active
-                    && capture.is_some()
+                    && monitor_capture.is_some()
                 {
-                    self.poll_portal(gpu, session, capture);
+                    self.poll_portal(gpu, session, monitor_capture);
                 }
             }
         }
@@ -1111,10 +1268,14 @@ impl DesktopCapture {
                     }
                 }
                 PortalCaptureEvent::DmaBufFrame(frame) => {
-                    self.accept_frame(frame);
+                    if self.selected != Some(STANDABLE_SOURCE_ID) {
+                        self.accept_frame(frame);
+                    }
                 }
                 PortalCaptureEvent::ShmFrame(shm) => {
-                    self.accept_shm_frame(gpu, session, shm);
+                    if self.selected != Some(STANDABLE_SOURCE_ID) {
+                        self.accept_shm_frame(gpu, session, shm);
+                    }
                 }
                 PortalCaptureEvent::Error(err) => {
                     self.set_issue(Some(DesktopIssue::Portal(err)));
@@ -1227,6 +1388,12 @@ impl DesktopCapture {
     /// Restarts the capture so the helper (or portal cache) registers every
     /// buffer again: needed after another encoder session joined `CaptureTargets`.
     pub fn restart(&mut self, session: &mut CaptureTargets<'_>) {
+        if let Some(dash) = self.dashboard.as_mut() {
+            dash.restart(session);
+            if let Some(err) = dash.take_layer_import_failed() {
+                self.layer_import_failed = Some(err);
+            }
+        }
         if self.portal.is_some() {
             self.latest = None;
             self.release_all(session);
@@ -1756,6 +1923,43 @@ mod tests {
             !link.restore_layer_for_session(),
             "restoring an already-usable layer is a no-op"
         );
+    }
+
+    #[test]
+    fn standable_virtual_source_appears_only_while_enabled_and_reverts_when_disabled() {
+        let link = DesktopLink::default();
+        let mon = DesktopSource {
+            id: 7,
+            width: 1920,
+            height: 1080,
+            refresh_millihz: 60_000,
+            name: "DP-1".into(),
+        };
+        link.publish(vec![mon.clone()], Some(7));
+        assert!(!link.standable_available());
+        assert!(!link.request(STANDABLE_SOURCE_ID));
+
+        link.set_standable_available(true);
+        assert!(link.standable_available());
+        let listing = link.listing_since(0).unwrap();
+        assert_eq!(listing.sources.len(), 2);
+        assert_eq!(listing.sources[1].id, STANDABLE_SOURCE_ID);
+        assert_eq!(listing.sources[1].wire().kind, SourceKind::Window);
+        assert_eq!(listing.sources[1].name, STANDABLE_SOURCE_NAME);
+
+        assert!(link.request(STANDABLE_SOURCE_ID));
+        assert!(link.is_standable_selected());
+        link.publish(vec![mon], Some(STANDABLE_SOURCE_ID));
+        assert_eq!(link.active_source_id(), Some(STANDABLE_SOURCE_ID));
+
+        // Switching away from Standable removes the chip and falls back to DP-1.
+        link.set_standable_available(false);
+        assert!(!link.standable_available());
+        assert!(!link.is_standable_selected());
+        let after = link.listing_since(listing.revision).unwrap();
+        assert_eq!(after.sources.len(), 1);
+        assert_eq!(after.sources[0].id, 7);
+        assert_eq!(after.active, Some(7));
     }
 
     #[test]

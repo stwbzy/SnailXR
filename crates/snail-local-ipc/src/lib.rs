@@ -11,6 +11,7 @@ pub mod capture_ipc;
 mod clock;
 #[allow(unsafe_code)]
 mod connect;
+pub mod dashboard_ipc;
 mod model;
 #[allow(unsafe_code)]
 pub mod portal_capture;
@@ -41,6 +42,13 @@ pub use capture_ipc::{
 };
 pub use clock::{local_date_time, LocalDateTime, SystemMonotonicClock};
 pub use connect::{effective_uid, verify_same_user};
+pub use dashboard_ipc::{
+    dashboard_seqpacket_pair, DashboardClientMessage, DashboardIpcClient, DashboardIpcListener,
+    DashboardIpcServerConn, DashboardOverlayInfo, DashboardServerMessage, DashboardSubmitFrameMsg,
+    DASHBOARD_BUTTON_LEFT, DASHBOARD_BUTTON_MIDDLE, DASHBOARD_BUTTON_RIGHT,
+    DASHBOARD_CLIENT_MSG_LEN, DASHBOARD_IPC_VERSION, DASHBOARD_SERVER_MSG_LEN,
+    DASHBOARD_SOCKET_NAME, MAX_DASHBOARD_TEXT_BYTES,
+};
 pub use frame_ipc::{
     create_raw_rgba_memfd, seqpacket_pair, ColorSpace, CompositorVisualsMsg, FrameClientMessage,
     FrameIpcClient, FrameIpcListener, FrameIpcServerConn, FrameServerMessage, ImageTable,

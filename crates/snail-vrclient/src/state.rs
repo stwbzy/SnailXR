@@ -12,13 +12,15 @@ use snail_core::{
 };
 use snail_hsaa::{EyeIntrinsics, Jitter, JitterSequence, Quat, LIVE_PHASES};
 use snail_local_ipc::{
-    create_raw_rgba_memfd, touch_plus_buttons, BodySnapshot, ColorSpace, HandPoseSnapshot,
-    HapticPulseCmd, JitterMode, OverlayLayerMsg, PoseReplyState, SubmitEyeMsg,
-    TouchPlusControllerState, UnregisterImageMsg, UploadRawImageMsg, MAX_COMPOSITOR_OVERLAY_SLOTS,
+    create_raw_rgba_memfd, touch_plus_buttons, BodySnapshot, ColorSpace, DashboardSubmitFrameMsg,
+    HandPoseSnapshot, HapticPulseCmd, JitterMode, OverlayLayerMsg, PoseReplyState, SubmitEyeMsg,
+    TouchPlusControllerState, UnregisterImageMsg, UploadRawImageMsg, DASHBOARD_SOCKET_NAME,
+    MAX_COMPOSITOR_OVERLAY_SLOTS,
 };
 
 use crate::abi::*;
 use crate::actions_json::{ActionKind, HandSide, InputActionRegistry};
+use crate::dashboard_worker::{DashboardIpcWorker, DashboardWorkItem};
 use crate::devices::{self, DevicePoses, DeviceSlot, TrackerInfo, FIRST_TRACKER_INDEX};
 use crate::hand_mode::{
     suppress_synthetic_inputs, uses_optical_profile, HandProfilePolicy, OpticalProfile,
@@ -551,7 +553,10 @@ pub struct VrClientState {
     settings: Mutex<SettingsStore>,
     pub input: Mutex<InputActionRegistry>,
     auto_manifest_attempted: AtomicBool,
-    pub overlays: Mutex<OverlayStore>,
+    pub overlays: Arc<Mutex<OverlayStore>>,
+    dashboard_sock: Option<PathBuf>,
+    dashboard_worker: Mutex<Option<DashboardIpcWorker>>,
+    dashboard_vk: Mutex<Option<(u64, VulkanExportBridge)>>,
     last_sent_overlays: Mutex<[Option<OverlayLayerMsg>; MAX_COMPOSITOR_OVERLAY_SLOTS]>,
     last_valid_hmd_position: Mutex<[f32; 3]>,
     last_good_pose: Mutex<Option<CachedGoodPose>>,
@@ -584,6 +589,15 @@ impl VrClientState {
         pose_sock: Option<PathBuf>,
         frame_sock: Option<PathBuf>,
     ) -> Self {
+        let dashboard_sock =
+            resolve_ipc_socket(&["SNAILXR_DASHBOARD_SOCKET"], DASHBOARD_SOCKET_NAME).or_else(
+                || {
+                    frame_sock
+                        .as_ref()
+                        .and_then(|p| p.parent())
+                        .map(|dir| dir.join(DASHBOARD_SOCKET_NAME))
+                },
+            );
         let feedback = Arc::new(SharedRuntimeFeedback::default());
         let frame_enabled = app_type_uses_frame_ipc(app_type);
         if std::env::var_os("SNAILXR_LOG").is_some_and(|v| v != "0") {
@@ -633,7 +647,10 @@ impl VrClientState {
             settings: Mutex::new(SettingsStore::default()),
             input: Mutex::new(InputActionRegistry::new()),
             auto_manifest_attempted: AtomicBool::new(false),
-            overlays: Mutex::new(OverlayStore::new()),
+            overlays: Arc::new(Mutex::new(OverlayStore::new())),
+            dashboard_sock,
+            dashboard_worker: Mutex::new(None),
+            dashboard_vk: Mutex::new(None),
             last_sent_overlays: Mutex::new([None; MAX_COMPOSITOR_OVERLAY_SLOTS]),
             last_valid_hmd_position: Mutex::new([0.0, SEATED_TO_STANDING_Y_METERS, 0.0]),
             last_good_pose: Mutex::new(None),
@@ -744,6 +761,14 @@ impl VrClientState {
         self.initialized.store(false, Ordering::Release);
         if let Ok(mut comp) = self.compositor.lock() {
             comp.vk_bridge.take();
+        }
+        if let Ok(mut dvk) = self.dashboard_vk.lock() {
+            dvk.take();
+        }
+        if let Ok(mut dw) = self.dashboard_worker.lock() {
+            if let Some(mut worker) = dw.take() {
+                worker.shutdown();
+            }
         }
         if let Ok(mut w) = self.workers.lock() {
             if let Some(mut workers) = w.take() {
@@ -2747,24 +2772,258 @@ impl VrClientState {
         }
     }
 
+    fn ensure_dashboard_worker(&self) -> u64 {
+        let Ok(mut guard) = self.dashboard_worker.lock() else {
+            return 0;
+        };
+        let worker = guard.get_or_insert_with(|| {
+            DashboardIpcWorker::start(
+                self.dashboard_sock.clone(),
+                Arc::clone(&self.overlays),
+                Arc::clone(&self.events),
+            )
+        });
+        worker.reconnect_epoch()
+    }
+
+    fn enqueue_dashboard_item(&self, item: DashboardWorkItem) {
+        let _ = self.ensure_dashboard_worker();
+        if let Ok(guard) = self.dashboard_worker.lock() {
+            if let Some(worker) = guard.as_ref() {
+                worker.enqueue(item);
+            }
+        }
+    }
+
+    pub fn create_dashboard_overlay(
+        &self,
+        key: &str,
+        name: &str,
+    ) -> Result<(VROverlayHandle_t, VROverlayHandle_t), EVROverlayError> {
+        let (main_h, thumb_h, info) = {
+            let Ok(mut store) = self.overlays.lock() else {
+                return Err(VROverlayError_InvalidHandle);
+            };
+            let (main_h, thumb_h) = store.create_dashboard(key, name)?;
+            let info = store.get(main_h)?.dashboard_info();
+            (main_h, thumb_h, info)
+        };
+        self.enqueue_dashboard_item(DashboardWorkItem::RegisterDashboard(info));
+        Ok((main_h, thumb_h))
+    }
+
+    pub fn notify_dashboard_metadata_changed(&self, handle: VROverlayHandle_t) {
+        let info = self.overlays.lock().ok().and_then(|store| {
+            let ov = store.get(handle).ok()?;
+            ov.is_dashboard.then(|| ov.dashboard_info())
+        });
+        if let Some(info) = info {
+            self.enqueue_dashboard_item(DashboardWorkItem::RegisterDashboard(info));
+        }
+    }
+
+    fn submit_dashboard_vulkan_texture(
+        &self,
+        handle: VROverlayHandle_t,
+        vk_tex: &VRVulkanTextureData_t,
+    ) -> EVROverlayError {
+        if vk_tex.m_nImage == 0
+            || vk_tex.m_pDevice.is_null()
+            || vk_tex.m_pQueue.is_null()
+            || vk_tex.m_nWidth == 0
+            || vk_tex.m_nHeight == 0
+        {
+            return VROverlayError_InvalidTexture;
+        }
+        let epoch = self.ensure_dashboard_worker();
+        let owner_key = AUX_OWNER_OVERLAY_BASE + handle;
+
+        enum ExportedDash {
+            Dmabuf {
+                image_id: u64,
+                register: Option<(snail_local_ipc::RegisterImageMsg, std::os::fd::OwnedFd)>,
+                unregisters: Vec<UnregisterImageMsg>,
+                sync_fd: Option<std::os::fd::OwnedFd>,
+            },
+            RawRgba(Vec<u8>),
+        }
+
+        let exported = {
+            let Ok(mut dvk) = self.dashboard_vk.lock() else {
+                return VROverlayError_InvalidTexture;
+            };
+            let need_new = !dvk
+                .as_ref()
+                .is_some_and(|(ep, b)| *ep == epoch && b.matches_device(vk_tex));
+            if need_new {
+                match VulkanExportBridge::for_overlay_texture(vk_tex) {
+                    Ok(bridge) => *dvk = Some((epoch, bridge)),
+                    Err(e) => {
+                        crate::loadtrace::state(&format!("dash_vk_{handle}"), || {
+                            format!("dashboard overlay h={handle} bridge init failed: {e}")
+                        });
+                        return VROverlayError_InvalidTexture;
+                    }
+                }
+            }
+            let Some((_, bridge)) = dvk.as_mut() else {
+                return VROverlayError_InvalidTexture;
+            };
+            let dmabuf_try = if bridge.has_mem_fd_ext() {
+                bridge.submit_aux_copy(owner_key, vk_tex, 0).ok()
+            } else {
+                None
+            };
+            if let Some(outcome) = dmabuf_try {
+                ExportedDash::Dmabuf {
+                    image_id: outcome.image_id,
+                    register: outcome.register,
+                    unregisters: outcome.unregisters,
+                    sync_fd: outcome.sync_fd,
+                }
+            } else {
+                match bridge.readback_rgba(vk_tex, 0) {
+                    Ok(rgba) => ExportedDash::RawRgba(rgba),
+                    Err(e) => {
+                        crate::loadtrace::state(&format!("dash_rb_{handle}"), || {
+                            format!("dashboard overlay h={handle} readback failed: {e}")
+                        });
+                        return VROverlayError_InvalidTexture;
+                    }
+                }
+            }
+        };
+
+        let (image_id, uv_bounds, flags) = match exported {
+            ExportedDash::Dmabuf {
+                image_id,
+                register,
+                unregisters,
+                sync_fd,
+            } => {
+                for unreg in unregisters {
+                    self.enqueue_dashboard_item(DashboardWorkItem::UnregisterImage(unreg));
+                }
+                if let Some((msg, dmabuf_fd)) = register {
+                    self.enqueue_dashboard_item(DashboardWorkItem::RegisterImage {
+                        msg,
+                        dmabuf_fd,
+                    });
+                }
+                let (uv, flags) = {
+                    let Ok(mut store) = self.overlays.lock() else {
+                        return VROverlayError_InvalidHandle;
+                    };
+                    let Ok(ov) = store.get_mut(handle) else {
+                        return VROverlayError_InvalidHandle;
+                    };
+                    ov.image_id = Some(image_id);
+                    ov.tex_width = vk_tex.m_nWidth;
+                    ov.tex_height = vk_tex.m_nHeight;
+                    ov.api_type = TextureType_Vulkan;
+                    ov.native_vulkan = Some(SavedVulkanTex::from_abi(vk_tex));
+                    (
+                        [
+                            ov.tex_bounds.uMin,
+                            ov.tex_bounds.vMin,
+                            ov.tex_bounds.uMax,
+                            ov.tex_bounds.vMax,
+                        ],
+                        ov.flags,
+                    )
+                };
+                self.enqueue_dashboard_item(DashboardWorkItem::SubmitFrame {
+                    msg: DashboardSubmitFrameMsg {
+                        overlay_id: handle,
+                        image_id,
+                        width: vk_tex.m_nWidth,
+                        height: vk_tex.m_nHeight,
+                        uv_bounds: uv,
+                        flags,
+                    },
+                    acquire_sync_fd: sync_fd,
+                });
+                return VROverlayError_None;
+            }
+            ExportedDash::RawRgba(rgba) => {
+                let Ok(rgba_fd) = create_raw_rgba_memfd(&rgba) else {
+                    return VROverlayError_InvalidTexture;
+                };
+                let (image_id, uv, flags) = {
+                    let Ok(mut store) = self.overlays.lock() else {
+                        return VROverlayError_InvalidHandle;
+                    };
+                    let new_id = (1_u64 << 63) | handle;
+                    let Ok(ov) = store.get_mut(handle) else {
+                        return VROverlayError_InvalidHandle;
+                    };
+                    ov.image_id = Some(new_id);
+                    ov.tex_width = vk_tex.m_nWidth;
+                    ov.tex_height = vk_tex.m_nHeight;
+                    ov.api_type = TextureType_Vulkan;
+                    ov.native_vulkan = Some(SavedVulkanTex::from_abi(vk_tex));
+                    (
+                        new_id,
+                        [
+                            ov.tex_bounds.uMin,
+                            ov.tex_bounds.vMin,
+                            ov.tex_bounds.uMax,
+                            ov.tex_bounds.vMax,
+                        ],
+                        ov.flags,
+                    )
+                };
+                self.enqueue_dashboard_item(DashboardWorkItem::UploadRawImage {
+                    msg: UploadRawImageMsg {
+                        image_id,
+                        width: vk_tex.m_nWidth,
+                        height: vk_tex.m_nHeight,
+                        mem_size: rgba.len() as u64,
+                    },
+                    rgba_fd,
+                });
+                (image_id, uv, flags)
+            }
+        };
+        self.enqueue_dashboard_item(DashboardWorkItem::SubmitFrame {
+            msg: DashboardSubmitFrameMsg {
+                overlay_id: handle,
+                image_id,
+                width: vk_tex.m_nWidth,
+                height: vk_tex.m_nHeight,
+                uv_bounds,
+                flags,
+            },
+            acquire_sync_fd: None,
+        });
+        VROverlayError_None
+    }
+
     pub fn set_overlay_texture(
         &self,
         handle: VROverlayHandle_t,
         tex: &Texture_t,
     ) -> EVROverlayError {
-        {
+        let (is_dashboard, is_thumb) = {
             let Ok(store) = self.overlays.lock() else {
                 return VROverlayError_InvalidHandle;
             };
-            if store.get(handle).is_err() {
+            let Ok(ov) = store.get(handle) else {
                 return VROverlayError_InvalidHandle;
-            }
+            };
+            (ov.is_dashboard, ov.is_dashboard_thumbnail)
+        };
+        if is_thumb {
+            return VROverlayError_None;
         }
         if tex.eType != TextureType_Vulkan || tex.handle.is_null() {
             return VROverlayError_InvalidTexture;
         }
         // SAFETY: `TextureType_Vulkan` handle points to live `VRVulkanTextureData_t`.
         let vk_tex = unsafe { &*(tex.handle.cast::<VRVulkanTextureData_t>()) };
+        if is_dashboard {
+            return self.submit_dashboard_vulkan_texture(handle, vk_tex);
+        }
         let image_id = match self.export_aux_vulkan_texture(AUX_OWNER_OVERLAY_BASE + handle, vk_tex)
         {
             Ok(id) => id,
@@ -2817,7 +3076,7 @@ impl VrClientState {
         let Ok(rgba_fd) = create_raw_rgba_memfd(rgba) else {
             return VROverlayError_InvalidParameter;
         };
-        let (old_id, new_id) = {
+        let (old_id, new_id, is_dashboard, is_thumb, uv_bounds, flags) = {
             let Ok(mut store) = self.overlays.lock() else {
                 return VROverlayError_InvalidHandle;
             };
@@ -2825,14 +3084,55 @@ impl VrClientState {
             let Ok(ov) = store.get_mut(handle) else {
                 return VROverlayError_InvalidHandle;
             };
+            if ov.is_dashboard_thumbnail {
+                return VROverlayError_None;
+            }
             let old = ov.image_id;
             ov.image_id = Some(new_id);
             ov.tex_width = width;
             ov.tex_height = height;
             ov.api_type = TextureType_Invalid;
             ov.native_vulkan = None;
-            (old, new_id)
+            (
+                old,
+                new_id,
+                ov.is_dashboard,
+                ov.is_dashboard_thumbnail,
+                [
+                    ov.tex_bounds.uMin,
+                    ov.tex_bounds.vMin,
+                    ov.tex_bounds.uMax,
+                    ov.tex_bounds.vMax,
+                ],
+                ov.flags,
+            )
         };
+        if is_thumb {
+            return VROverlayError_None;
+        }
+        if is_dashboard {
+            self.enqueue_dashboard_item(DashboardWorkItem::UploadRawImage {
+                msg: UploadRawImageMsg {
+                    image_id: new_id,
+                    width,
+                    height,
+                    mem_size: rgba.len() as u64,
+                },
+                rgba_fd,
+            });
+            self.enqueue_dashboard_item(DashboardWorkItem::SubmitFrame {
+                msg: DashboardSubmitFrameMsg {
+                    overlay_id: handle,
+                    image_id: new_id,
+                    width,
+                    height,
+                    uv_bounds,
+                    flags,
+                },
+                acquire_sync_fd: None,
+            });
+            return VROverlayError_None;
+        }
         self.enqueue_frame_item(FrameWorkItem::UploadRawImage {
             msg: UploadRawImageMsg {
                 image_id: new_id,
@@ -2851,8 +3151,11 @@ impl VrClientState {
 
     pub fn set_overlay_from_file(&self, handle: VROverlayHandle_t, path: &Path) -> EVROverlayError {
         if let Ok(store) = self.overlays.lock() {
-            if store.get(handle).is_err() {
+            let Ok(ov) = store.get(handle) else {
                 return VROverlayError_InvalidHandle;
+            };
+            if ov.is_dashboard_thumbnail {
+                return VROverlayError_None;
             }
         }
         let (w, h, rgba) = match load_overlay_image_rgba(path) {
@@ -2863,7 +3166,7 @@ impl VrClientState {
     }
 
     pub fn clear_overlay_texture(&self, handle: VROverlayHandle_t) -> EVROverlayError {
-        let old_id = {
+        let (old_id, is_dashboard) = {
             let Ok(mut store) = self.overlays.lock() else {
                 return VROverlayError_InvalidHandle;
             };
@@ -2873,14 +3176,30 @@ impl VrClientState {
             ov.tex_width = 0;
             ov.tex_height = 0;
             ov.native_vulkan = None;
-            ov.image_id.take()
+            (ov.image_id.take(), ov.is_dashboard)
         };
+        if is_dashboard {
+            if let Ok(mut dvk) = self.dashboard_vk.lock() {
+                if let Some((_, bridge)) = dvk.as_mut() {
+                    if let Some(unreg) = bridge.clear_aux_owner(AUX_OWNER_OVERLAY_BASE + handle) {
+                        self.enqueue_dashboard_item(DashboardWorkItem::UnregisterImage(unreg));
+                    }
+                }
+            }
+            return VROverlayError_None;
+        }
         self.release_aux_export(AUX_OWNER_OVERLAY_BASE + handle, old_id);
         self.sync_overlays_to_ipc();
         VROverlayError_None
     }
 
     pub fn destroy_overlay(&self, handle: VROverlayHandle_t) -> EVROverlayError {
+        let is_dashboard = self
+            .overlays
+            .lock()
+            .ok()
+            .and_then(|s| s.get(handle).ok().map(|ov| ov.is_dashboard))
+            .unwrap_or(false);
         let removed_id = {
             let Ok(mut store) = self.overlays.lock() else {
                 return VROverlayError_InvalidHandle;
@@ -2890,6 +3209,19 @@ impl VrClientState {
                 Err(e) => return e,
             }
         };
+        if is_dashboard {
+            if let Ok(mut dvk) = self.dashboard_vk.lock() {
+                if let Some((_, bridge)) = dvk.as_mut() {
+                    if let Some(unreg) = bridge.clear_aux_owner(AUX_OWNER_OVERLAY_BASE + handle) {
+                        self.enqueue_dashboard_item(DashboardWorkItem::UnregisterImage(unreg));
+                    }
+                }
+            }
+            self.enqueue_dashboard_item(DashboardWorkItem::UnregisterDashboard {
+                overlay_id: handle,
+            });
+            return VROverlayError_None;
+        }
         if removed_id.is_some() {
             self.release_aux_export(AUX_OWNER_OVERLAY_BASE + handle, removed_id);
         }

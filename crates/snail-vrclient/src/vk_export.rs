@@ -30,6 +30,16 @@ impl VulkanExportBridge {
     /// Borrows the game's Vulkan handles from `VRVulkanTextureData_t` without taking ownership
     /// of `VkInstance`/`VkDevice`/`VkQueue`.
     pub fn for_texture(tex: &VRVulkanTextureData_t) -> Result<Self, String> {
+        let bridge = Self::for_overlay_texture(tex)?;
+        if !bridge.has_mem_fd_ext() {
+            return Err("vkGetMemoryFdKHR unavailable on VkDevice".into());
+        }
+        Ok(bridge)
+    }
+
+    /// Borrows Vulkan handles for an auxiliary/dashboard overlay texture, allowing a safe
+    /// staging-buffer readback fallback when `vkGetMemoryFdKHR` is absent on the app's device.
+    pub fn for_overlay_texture(tex: &VRVulkanTextureData_t) -> Result<Self, String> {
         if tex.m_pInstance.is_null()
             || tex.m_pPhysicalDevice.is_null()
             || tex.m_pDevice.is_null()
@@ -47,13 +57,28 @@ impl VulkanExportBridge {
                 tex.m_nQueueFamilyIndex,
             )
         }?;
-        if !inner.has_mem_fd_ext() {
-            return Err("vkGetMemoryFdKHR unavailable on VkDevice".into());
-        }
         Ok(Self {
             inner,
             next_image_id: 1,
         })
+    }
+
+    pub fn has_mem_fd_ext(&self) -> bool {
+        self.inner.has_mem_fd_ext()
+    }
+
+    pub fn readback_rgba(
+        &mut self,
+        tex: &VRVulkanTextureData_t,
+        src_array_layer: u32,
+    ) -> Result<Vec<u8>, String> {
+        self.inner.readback_rgba(
+            vk::Image::from_raw(tex.m_nImage),
+            src_array_layer,
+            tex.m_nWidth,
+            tex.m_nHeight,
+            vk::Format::from_raw(tex.m_nFormat as i32),
+        )
     }
 
     pub fn matches_device(&self, tex: &VRVulkanTextureData_t) -> bool {

@@ -8,20 +8,28 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use snail_protocol::{PointerButtonId, TextInputAction};
+use snail_protocol::{PointerButtonId, SourceKind, TextInputAction};
 
 const MAX_PENDING_POINTER_BUTTONS: usize = 32;
 const MAX_PENDING_KEY_EVENTS: usize = 64;
 const MAX_PENDING_TEXT_INPUT_EVENTS: usize = 64;
 
-/// One monitor of the PC.
+/// One monitor (or virtual app dashboard panel) of the PC.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DesktopMonitor {
     pub id: u32,
+    pub kind: SourceKind,
     pub name: String,
     pub width: u32,
     pub height: u32,
     pub refresh_millihz: u32,
+}
+
+impl DesktopMonitor {
+    /// True when this virtual source represents Standable's VR dashboard panel.
+    pub(crate) fn is_standable(&self) -> bool {
+        self.kind == SourceKind::Window && self.name.eq_ignore_ascii_case("Standable")
+    }
 }
 
 /// One numbered workspace of the PC desktop (`WORKSPACES_V1`).
@@ -57,6 +65,20 @@ pub(crate) struct DesktopView {
     pub active_source: Option<u32>,
     /// Changes whenever anything above changes.
     pub revision: u64,
+}
+
+impl DesktopView {
+    /// Returns Standable's virtual VR panel source when Standable tracking is active.
+    pub(crate) fn standable_source(&self) -> Option<&DesktopMonitor> {
+        self.monitors.iter().find(|m| m.is_standable())
+    }
+
+    /// True when the active monitor/overlay source is Standable's VR panel.
+    pub(crate) fn is_standable_active(&self) -> bool {
+        let active = self.showing.or(self.active_source);
+        self.standable_source()
+            .is_some_and(|s| active == Some(s.id))
+    }
 }
 
 /// In-VR desktop overlay update to send to the PC (`DESKTOP_OVERLAY_V1`).
@@ -610,6 +632,7 @@ mod tests {
     fn monitor(id: u32, name: &str) -> DesktopMonitor {
         DesktopMonitor {
             id,
+            kind: SourceKind::Monitor,
             name: name.into(),
             width: 1_920,
             height: 1_080,

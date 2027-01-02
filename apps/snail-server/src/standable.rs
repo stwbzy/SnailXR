@@ -8,18 +8,23 @@
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use snail_core::PoseSample;
-use snail_local_ipc::{BodySnapshot, LatestPoseInputSlot, TouchPlusControllerState};
+use snail_local_ipc::{effective_uid, BodySnapshot, LatestPoseInputSlot, TouchPlusControllerState};
 
 use crate::body_source::{BodySource, BodySourceGate};
+use crate::dashboard_overlay::DashboardOverlayHub;
+use crate::desktop::DesktopLink;
+use crate::games::steam::{steam_roots, SteamKind};
 use crate::slimevr::{
     publish_body, run_connected_session, BodyOut, SlimeVrInputHandle, SlimeVrInputState,
 };
@@ -36,6 +41,200 @@ const HOST_BIN_NAME: &str = "snail-standable-host";
 /// default Linux ephemeral range (32768-60999), so any program may be handed it.
 /// The driver aborts the whole host process when it cannot bind it.
 const DRIVER_PORT: u16 = 39741;
+/// Loopback TCP port bound by Standable's UI application (`Standable.exe`).
+const UI_PORT: u16 = 39742;
+/// Steam AppID of Standable: Full Body Estimation.
+pub const STANDABLE_STEAM_APP_ID: u32 = 2_370_570;
+const UI_LAUNCH_COOLDOWN: Duration = Duration::from_secs(8);
+const UI_QUIT_GRACE: Duration = Duration::from_millis(2500);
+
+static LAST_UI_LAUNCH: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+/// Whether auto-launching / auto-closing Standable's UI is enabled (`SNAILXR_STANDABLE_UI=0` disables it).
+pub fn standable_ui_auto_enabled() -> bool {
+    std::env::var("SNAILXR_STANDABLE_UI")
+        .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+fn is_standable_exe_argv0(argv0: &str) -> bool {
+    let normalized = argv0.trim().replace('\\', "/");
+    normalized
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("standable.exe"))
+}
+
+/// Finds same-user PIDs running `Standable.exe` (never matching Steam or Proton wrapper processes).
+pub fn find_standable_ui_pids() -> Vec<u32> {
+    let uid = effective_uid();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.uid() != uid {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(path.join("cmdline")) else {
+            continue;
+        };
+        let Some(argv0_bytes) = cmdline.split(|&b| b == 0).next() else {
+            continue;
+        };
+        let argv0 = String::from_utf8_lossy(argv0_bytes);
+        if is_standable_exe_argv0(&argv0) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Returns true when Standable's UI application is already running.
+pub fn is_standable_ui_running(hub: Option<&DashboardOverlayHub>) -> bool {
+    hub.is_some_and(DashboardOverlayHub::is_connected)
+        || !find_standable_ui_pids().is_empty()
+        || loopback_port_in_use(UI_PORT)
+}
+
+fn detect_standable_steam_kind() -> Option<SteamKind> {
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let manifest = format!("steamapps/appmanifest_{STANDABLE_STEAM_APP_ID}.acf");
+        for root in steam_roots(&PathBuf::from(home)) {
+            for lib in root.libraries() {
+                if lib.join(&manifest).is_file() {
+                    return Some(root.kind);
+                }
+            }
+        }
+    }
+    if in_path("steam") {
+        Some(SteamKind::Native)
+    } else if in_path("flatpak") {
+        Some(SteamKind::Flatpak)
+    } else {
+        None
+    }
+}
+
+fn in_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+/// Launches Standable's UI through Steam if it is not already running (cooldown-protected).
+pub fn launch_standable_ui_if_needed(hub: Option<&DashboardOverlayHub>) {
+    if !standable_ui_auto_enabled() || is_standable_ui_running(hub) {
+        return;
+    }
+    let lock = LAST_UI_LAUNCH.get_or_init(|| Mutex::new(None));
+    {
+        let mut last = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|at| at.elapsed() < UI_LAUNCH_COOLDOWN) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let Some(kind) = detect_standable_steam_kind() else {
+        eprintln!("snail-server: cannot auto-launch Standable UI: Steam was not found");
+        return;
+    };
+    let use_scope = in_path("systemd-run") && std::env::var_os("XDG_RUNTIME_DIR").is_some();
+    let mut args: Vec<String> = Vec::new();
+    if use_scope {
+        args.extend(
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+    }
+    match kind {
+        SteamKind::Native => args.push("steam".into()),
+        SteamKind::Flatpak => {
+            args.extend(
+                ["flatpak", "run", "com.valvesoftware.Steam"]
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+        }
+    }
+    args.push(format!("steam://rungameid/{STANDABLE_STEAM_APP_ID}"));
+
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    for name in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
+        cmd.env_remove(name);
+    }
+    match cmd.spawn() {
+        Ok(mut child) => {
+            println!("STANDABLE launching UI via Steam (AppID {STANDABLE_STEAM_APP_ID})");
+            let _ = thread::Builder::new()
+                .name("standable-ui-launch".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(err) => {
+            eprintln!("snail-server: failed to auto-launch Standable UI via Steam: {err}");
+        }
+    }
+}
+
+/// Gracefully closes Standable's UI when leaving Standable tracking: first sends
+/// OpenVR `VREvent_Quit`, then falls back to `SIGTERM` on `Standable.exe` only.
+pub fn stop_standable_ui(hub: Option<&DashboardOverlayHub>) {
+    if !standable_ui_auto_enabled() {
+        return;
+    }
+    let initial_pids = find_standable_ui_pids();
+    if initial_pids.is_empty() && !hub.is_some_and(DashboardOverlayHub::is_connected) {
+        return;
+    }
+    if let Some(hub) = hub {
+        if hub.is_connected() {
+            println!("STANDABLE sending graceful OpenVR quit to UI");
+            hub.request_quit();
+        }
+    }
+    let deadline = Instant::now() + UI_QUIT_GRACE;
+    while Instant::now() < deadline {
+        if find_standable_ui_pids().is_empty() {
+            println!("STANDABLE UI closed cleanly");
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let remaining = find_standable_ui_pids();
+    if remaining.is_empty() {
+        return;
+    }
+    println!(
+        "STANDABLE UI still running after graceful quit; sending SIGTERM to {:?}",
+        remaining
+    );
+    for pid in remaining {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
 
 /// Whether the native Standable bridge is enabled (`SNAILXR_STANDABLE=0` disables it).
 pub fn standable_enabled() -> bool {
@@ -335,6 +534,17 @@ pub struct StandableBridge {
 impl StandableBridge {
     /// Starts the Standable bridge gated on `gate.active() == BodySource::Standable`.
     pub fn start_gated(slot: Arc<LatestPoseInputSlot>, gate: Arc<BodySourceGate>) -> Self {
+        Self::start_gated_with_ui(slot, gate, None, None)
+    }
+
+    /// Starts the Standable bridge wired to the virtual desktop monitor list and
+    /// dashboard overlay hub for auto-launching and auto-closing Standable's UI.
+    pub fn start_gated_with_ui(
+        slot: Arc<LatestPoseInputSlot>,
+        gate: Arc<BodySourceGate>,
+        desktop_link: Option<Arc<DesktopLink>>,
+        dashboard_hub: Option<Arc<DashboardOverlayHub>>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (slime_handle, input, tracker_count) = SlimeVrInputHandle::new(
             Arc::clone(&slot),
@@ -355,6 +565,8 @@ impl StandableBridge {
                     worker_stop,
                     tracker_count,
                     &worker_connected,
+                    desktop_link,
+                    dashboard_hub,
                 )
             })
             .ok();
@@ -392,6 +604,7 @@ impl Drop for StandableBridge {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_standable_worker(
     slot: Arc<LatestPoseInputSlot>,
     input: Arc<Mutex<SlimeVrInputState>>,
@@ -399,6 +612,8 @@ fn run_standable_worker(
     stop: Arc<AtomicBool>,
     tracker_count: Arc<AtomicU8>,
     connected: &AtomicBool,
+    desktop_link: Option<Arc<DesktopLink>>,
+    dashboard_hub: Option<Arc<DashboardOverlayHub>>,
 ) {
     let mut next_attempt = Instant::now();
     let mut warned_missing = false;
@@ -406,15 +621,31 @@ fn run_standable_worker(
     let mut warned_audio = false;
     let mut audio_wait_since: Option<Instant> = None;
     let mut body_revision = 0_u32;
+    let mut was_selected = false;
 
     while !stop.load(Ordering::Acquire) {
-        if gate.active() != BodySource::Standable {
+        let selected = gate.active() == BodySource::Standable;
+        if let Some(link) = &desktop_link {
+            link.set_standable_available(selected);
+        }
+        if !selected {
+            if was_selected {
+                was_selected = false;
+                stop_standable_ui(dashboard_hub.as_deref());
+            }
             warned_missing = false;
             warned_port = false;
             warned_audio = false;
             audio_wait_since = None;
             thread::sleep(Duration::from_millis(50));
             continue;
+        }
+        was_selected = true;
+        if dashboard_hub
+            .as_deref()
+            .is_some_and(DashboardOverlayHub::take_standable_launch_request)
+        {
+            launch_standable_ui_if_needed(dashboard_hub.as_deref());
         }
         if Instant::now() < next_attempt {
             thread::sleep(Duration::from_millis(50));
@@ -532,6 +763,7 @@ fn run_standable_worker(
             standable_dir.display()
         );
         connected.store(true, Ordering::Release);
+        launch_standable_ui_if_needed(dashboard_hub.as_deref());
 
         run_connected_session(
             stream,
@@ -558,10 +790,24 @@ fn run_standable_worker(
         );
         stop_host_child(&mut child, &sock_path, true);
 
-        if !stop.load(Ordering::Acquire) && gate.active() == BodySource::Standable {
+        if stop.load(Ordering::Acquire) || gate.active() != BodySource::Standable {
+            if let Some(link) = &desktop_link {
+                link.set_standable_available(false);
+            }
+            if was_selected {
+                was_selected = false;
+                stop_standable_ui(dashboard_hub.as_deref());
+            }
+        } else {
             println!("STANDABLE host disconnected; retrying...");
             next_attempt = Instant::now() + START_RETRY_BACKOFF;
         }
+    }
+    if let Some(link) = &desktop_link {
+        link.set_standable_available(false);
+    }
+    if was_selected {
+        stop_standable_ui(dashboard_hub.as_deref());
     }
 }
 
@@ -719,5 +965,16 @@ mod tests {
         assert_eq!(slot.try_snapshot_body().unwrap().count, 1);
         bridge.shutdown();
         assert_eq!(slot.try_snapshot_body().unwrap().count, 1);
+    }
+
+    #[test]
+    fn matches_only_standable_exe_not_steam_or_proton_wrappers() {
+        assert!(is_standable_exe_argv0(
+            r"S:\steamapps\common\Standable Full Body Estimation\Standable.exe"
+        ));
+        assert!(is_standable_exe_argv0("/path/to/Standable.exe"));
+        assert!(!is_standable_exe_argv0(r"c:\windows\system32\steam.exe"));
+        assert!(!is_standable_exe_argv0("python3"));
+        assert!(!is_standable_exe_argv0("/usr/bin/reaper"));
     }
 }

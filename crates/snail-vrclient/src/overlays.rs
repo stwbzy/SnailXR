@@ -1,12 +1,12 @@
 //! Bounded OpenVR overlay store (`IVROverlay` + `IVROverlayView_003`) and transform math.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 
 use snail_local_ipc::{
-    OverlayLayerMsg, MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_RAW_UPLOAD_BYTES, MAX_RAW_UPLOAD_DIM,
-    OVERLAY_TRANSFORM_ABSOLUTE_STANDING, OVERLAY_TRANSFORM_HEAD_RELATIVE,
+    DashboardOverlayInfo, OverlayLayerMsg, MAX_COMPOSITOR_OVERLAY_SLOTS, MAX_RAW_UPLOAD_BYTES,
+    MAX_RAW_UPLOAD_DIM, OVERLAY_TRANSFORM_ABSOLUTE_STANDING, OVERLAY_TRANSFORM_HEAD_RELATIVE,
     OVERLAY_TRANSFORM_LEFT_CONTROLLER, OVERLAY_TRANSFORM_RIGHT_CONTROLLER,
 };
 
@@ -15,6 +15,7 @@ use crate::actions_json::resolve_manifest_path;
 use crate::math::{identity_matrix34, mul_mat34};
 
 pub const MAX_OVERLAYS: usize = 32;
+pub const MAX_OVERLAY_EVENTS: usize = 128;
 pub const AUX_OWNER_SKYBOX_BASE: u64 = 10;
 pub const AUX_OWNER_OVERLAY_BASE: u64 = 100;
 const RAW_IMAGE_ID_FLAG: u64 = 1_u64 << 63;
@@ -119,6 +120,11 @@ pub struct OverlayRecord {
     pub api_type: ETextureType,
     pub native_vulkan: Option<SavedVulkanTex>,
     pub view_ref_count: u32,
+    pub is_dashboard: bool,
+    pub is_dashboard_thumbnail: bool,
+    pub dashboard_visible: bool,
+    pub dashboard_active: bool,
+    pub events: VecDeque<VREvent_t>,
 }
 
 impl OverlayRecord {
@@ -169,6 +175,53 @@ impl OverlayRecord {
             api_type: TextureType_Invalid,
             native_vulkan: None,
             view_ref_count: 0,
+            is_dashboard: false,
+            is_dashboard_thumbnail: false,
+            dashboard_visible: false,
+            dashboard_active: false,
+            events: VecDeque::new(),
+        }
+    }
+
+    pub fn effective_mouse_scale(&self) -> [f32; 2] {
+        let [mx, my] = self.mouse_scale.v;
+        if mx.is_finite()
+            && my.is_finite()
+            && (mx > 1.5 || my > 1.5 || (self.tex_width <= 1 && self.tex_height <= 1))
+        {
+            [mx.max(1.0), my.max(1.0)]
+        } else {
+            [self.tex_width.max(1) as f32, self.tex_height.max(1) as f32]
+        }
+    }
+
+    pub fn dashboard_info(&self) -> DashboardOverlayInfo {
+        DashboardOverlayInfo {
+            overlay_id: self.handle,
+            width: self.tex_width,
+            height: self.tex_height,
+            mouse_scale: self.effective_mouse_scale(),
+            key: self.key.clone(),
+            name: self.name.clone(),
+        }
+    }
+
+    pub fn push_event(&mut self, evt: VREvent_t) {
+        if self.events.len() >= MAX_OVERLAY_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(evt);
+    }
+
+    pub fn poll_event(&mut self) -> Option<VREvent_t> {
+        self.events.pop_front()
+    }
+
+    pub fn is_visible_effective(&self) -> bool {
+        if self.is_dashboard {
+            self.dashboard_visible && self.dashboard_active
+        } else {
+            self.visible
         }
     }
 
@@ -419,6 +472,88 @@ impl OverlayStore {
         Ok(h)
     }
 
+    pub fn create_dashboard(
+        &mut self,
+        key: &str,
+        name: &str,
+    ) -> Result<(VROverlayHandle_t, VROverlayHandle_t), EVROverlayError> {
+        let main_h = self.create(K_INVALID_OVERLAY_HANDLE, key, name)?;
+        let thumb_key = format!("{key}.thumb");
+        let thumb_h = match self.create(main_h, &thumb_key, name) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = self.destroy(main_h);
+                return Err(e);
+            }
+        };
+        if let Some(rec) = self.by_handle.get_mut(&main_h) {
+            rec.is_dashboard = true;
+        }
+        if let Some(rec) = self.by_handle.get_mut(&thumb_h) {
+            rec.is_dashboard_thumbnail = true;
+        }
+        Ok((main_h, thumb_h))
+    }
+
+    pub fn dashboard_infos(&self) -> Vec<DashboardOverlayInfo> {
+        self.by_handle
+            .values()
+            .filter(|ov| ov.is_dashboard)
+            .map(OverlayRecord::dashboard_info)
+            .collect()
+    }
+
+    pub fn is_dashboard_visible(&self) -> bool {
+        self.by_handle
+            .values()
+            .any(|ov| ov.is_dashboard && ov.dashboard_visible)
+    }
+
+    pub fn is_active_dashboard_overlay(&self, handle: VROverlayHandle_t) -> bool {
+        self.by_handle
+            .get(&handle)
+            .is_some_and(|ov| ov.is_dashboard && ov.dashboard_visible && ov.dashboard_active)
+    }
+
+    /// Updates visibility for a dashboard overlay (`overlay_id == 0` applies to all dashboard overlays).
+    pub fn set_dashboard_visibility(&mut self, overlay_id: u64, visible: bool, active: bool) {
+        for ov in self.by_handle.values_mut() {
+            if !ov.is_dashboard {
+                continue;
+            }
+            if overlay_id != 0 && ov.handle != overlay_id {
+                continue;
+            }
+            let was_shown = ov.dashboard_visible && ov.dashboard_active;
+            ov.dashboard_visible = visible;
+            ov.dashboard_active = active;
+            let now_shown = ov.dashboard_visible && ov.dashboard_active;
+            if now_shown != was_shown {
+                let evt_type = if now_shown {
+                    VREvent_OverlayShown
+                } else {
+                    VREvent_OverlayHidden
+                };
+                ov.push_event(VREvent_t::overlay(evt_type, ov.handle));
+            }
+        }
+    }
+
+    pub fn target_dashboard_handle(&self, overlay_id: u64) -> Option<VROverlayHandle_t> {
+        if overlay_id != 0 {
+            return self
+                .by_handle
+                .get(&overlay_id)
+                .filter(|ov| ov.is_dashboard)
+                .map(|ov| ov.handle);
+        }
+        self.by_handle
+            .values()
+            .find(|ov| ov.is_dashboard && ov.dashboard_visible && ov.dashboard_active)
+            .or_else(|| self.by_handle.values().find(|ov| ov.is_dashboard))
+            .map(|ov| ov.handle)
+    }
+
     pub fn find(&self, key: &str) -> Option<VROverlayHandle_t> {
         self.by_key.get(key).copied()
     }
@@ -454,7 +589,9 @@ impl OverlayStore {
             .by_handle
             .values()
             .filter(|ov| {
-                ov.visible
+                !ov.is_dashboard
+                    && !ov.is_dashboard_thumbnail
+                    && ov.visible
                     && ov.image_id.is_some_and(|id| id != 0)
                     && ov.alpha > 0.001
                     && ov.width_meters > 0.0

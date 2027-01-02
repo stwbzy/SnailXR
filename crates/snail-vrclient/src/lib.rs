@@ -10,6 +10,7 @@ use std::ffi::{c_char, c_int, c_void};
 
 pub mod abi;
 pub mod actions_json;
+pub(crate) mod dashboard_worker;
 pub mod devices;
 mod frame_replay;
 pub mod hand_mode;

@@ -2567,6 +2567,7 @@ mod tests {
         desktop.begin_session(true);
         desktop.set_monitors(vec![crate::desktop::DesktopMonitor {
             id: 80,
+            kind: snail_protocol::SourceKind::Monitor,
             name: "DP-1".into(),
             width: 1_920,
             height: 1_080,

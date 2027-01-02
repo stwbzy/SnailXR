@@ -119,6 +119,8 @@ pub struct M7SyntheticServer {
     events: crate::events::Events,
     /// Desktop mode link; `DESKTOP_V1` is advertised only with it (UX-11).
     desktop: Option<Arc<crate::DesktopLink>>,
+    /// Dashboard overlay hub routing Standable pointer/scroll/keyboard events.
+    dashboard: Option<Arc<crate::DashboardOverlayHub>>,
     /// VR game launcher; `GAME_LAUNCHER_V1` is advertised only with it.
     games: Option<crate::games::GamesLink>,
     /// Local Unix socket for in-VR text input (`TEXT_INPUT_V1`).
@@ -341,6 +343,7 @@ impl M7SyntheticServer {
             session_active: None,
             events: crate::events::Events::new(),
             desktop: None,
+            dashboard: None,
             games: None,
             text_input: None,
             #[cfg(target_os = "linux")]
@@ -440,6 +443,14 @@ impl M7SyntheticServer {
     #[must_use]
     pub fn with_desktop(mut self, desktop: Arc<crate::DesktopLink>) -> Self {
         self.desktop = Some(desktop);
+        self
+    }
+
+    /// Routes VR pointer/scroll/keyboard input to connected OpenVR dashboard
+    /// overlays (e.g. Standable) when selected in the monitor bar.
+    #[must_use]
+    pub fn with_dashboard(mut self, dashboard: Arc<crate::DashboardOverlayHub>) -> Self {
+        self.dashboard = Some(dashboard);
         self
     }
 
@@ -1997,6 +2008,14 @@ impl M7SyntheticServer {
                                         && self.desktop.as_ref().is_some_and(|desktop| {
                                             desktop.request(select.source_id)
                                         });
+                                    if accepted
+                                        && select.source_id
+                                            == crate::dashboard_overlay::STANDABLE_SOURCE_ID
+                                    {
+                                        crate::standable::launch_standable_ui_if_needed(
+                                            self.dashboard.as_deref(),
+                                        );
+                                    }
                                     if !accepted {
                                         invalid_control_frames =
                                             invalid_control_frames.saturating_add(1);
@@ -2219,10 +2238,29 @@ impl M7SyntheticServer {
                                                 event.key,
                                             )
                                         {
-                                            if event.pressed && virtual_keyboard.open() {
-                                                crate::keyboard_layout::apply(layout);
+                                            if event.pressed {
+                                                if let Some(dash) = &self.dashboard {
+                                                    dash.set_keyboard_layout(layout);
+                                                }
+                                                if virtual_keyboard.open() {
+                                                    crate::keyboard_layout::apply(layout);
+                                                }
+                                            }
+                                        } else if (input_active || !event.pressed)
+                                            && self
+                                                .desktop
+                                                .as_ref()
+                                                .is_some_and(|d| d.is_standable_selected())
+                                        {
+                                            if let Some(dash) = &self.dashboard {
+                                                dash.push_key_event(event.key, event.pressed);
                                             }
                                         } else if input_active || !event.pressed {
+                                            if !event.pressed {
+                                                if let Some(dash) = &self.dashboard {
+                                                    dash.release_modifier(event.key);
+                                                }
+                                            }
                                             let _ = virtual_keyboard.key(event.key, event.pressed);
                                         }
                                     } else {
@@ -2869,17 +2907,41 @@ impl M7SyntheticServer {
                         .desktop
                         .as_ref()
                         .is_some_and(|desktop| desktop.pointer_active());
+                    let route_to_dashboard = pointer_active
+                        && self
+                            .desktop
+                            .as_ref()
+                            .is_some_and(|desktop| desktop.is_standable_selected())
+                        && self.dashboard.is_some();
                     if pointer_session {
-                        apply_pointer_tick(
-                            &mut virtual_pointer,
-                            pointer_active,
-                            session.receiver.take_pointer_motion(),
-                            tick_pointer_button.take(),
-                            tick_pointer_scroll.take(),
-                            self.desktop.as_deref(),
-                        );
+                        let motion = session.receiver.take_pointer_motion();
+                        let button = tick_pointer_button.take();
+                        let scroll = tick_pointer_scroll.take();
+                        if route_to_dashboard {
+                            virtual_pointer.release_all();
+                            if let Some(dash) = &self.dashboard {
+                                if let Some(m) = motion {
+                                    dash.push_pointer_motion(m.u, m.v);
+                                }
+                                if let Some(b) = button {
+                                    dash.push_pointer_button(b.button, b.pressed);
+                                }
+                                if let Some(s) = scroll {
+                                    dash.push_pointer_scroll(s.dx, s.dy);
+                                }
+                            }
+                        } else {
+                            apply_pointer_tick(
+                                &mut virtual_pointer,
+                                pointer_active,
+                                motion,
+                                button,
+                                scroll,
+                                self.desktop.as_deref(),
+                            );
+                        }
                     }
-                    if !pointer_active && keyboard_session {
+                    if (!pointer_active || route_to_dashboard) && keyboard_session {
                         virtual_keyboard.release_all();
                     }
                 }

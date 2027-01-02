@@ -11,6 +11,7 @@ mod calibration_ipc;
 mod calibration_observer;
 pub mod control;
 mod controller_guard;
+pub mod dashboard_overlay;
 mod desktop;
 mod desktop_layer;
 mod discovery;
@@ -63,6 +64,10 @@ pub use calibration_ipc::{
 };
 pub use calibration_observer::{
     CalibrationCandidateSummary, CalibrationObservationReport, CalibrationObserver,
+};
+pub use dashboard_overlay::{
+    DashboardOverlayHost, DashboardOverlayHub, STANDABLE_DEFAULT_SIZE, STANDABLE_SOURCE_ID,
+    STANDABLE_SOURCE_NAME,
 };
 pub use desktop::{
     decide_capture_backend, desktop_stream_size, BackendDecision, CaptureBackendPreference,
