@@ -40,10 +40,11 @@ android {
 
     defaultConfig {
         // -PsideBySide: otro identificador y otro nombre, para probar junto a la
-        // app instalada sin tocarla ni sus ajustes.
+        // app instalada sin tocarla ni sus ajustes. -PsideBySide=dev: «SnailXR Dev».
         def sideBySide = project.hasProperty("sideBySide")
-        applicationId sideBySide ? "io.github.stwbzy.snailxr.prueba" : "io.github.stwbzy.snailxr"
-        manifestPlaceholders = [appLabel: sideBySide ? "SnailXR prueba" : "@string/app_name"]
+        def isDev = sideBySide && project.property("sideBySide") == "dev"
+        applicationId "io.github.stwbzy.snailxr" + (isDev ? ".dev" : sideBySide ? ".prueba" : "")
+        manifestPlaceholders = [appLabel: isDev ? "SnailXR Dev" : sideBySide ? "SnailXR prueba" : "@string/app_name"]
         minSdk 29
         targetSdk 34
         versionCode((envValue("SNAILXR_VERSION_CODE") ?: defaultVersionCode.toString()).toInteger())
