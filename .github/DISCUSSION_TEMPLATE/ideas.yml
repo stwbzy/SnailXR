@@ -1,0 +1,50 @@
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share an idea or feature suggestion for **SnailXR**.
+        Both **English** and **Español** are welcome!
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to accomplish, or what feels rough in your current VR workflow?
+      placeholder: e.g., When switching between Wi-Fi and USB-C I have to manually adjust bitrate presets...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed idea
+      description: Describe how you envision this feature or improvement working.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Streaming & Codecs (VA-API / NVENC / Vulkan Video)
+        - Image Quality & Motion (SSW / Reflex-2 / HSAA / Foveation / CAS)
+        - Tracking & FBT (Meta / SlimeVR / Standable / Estimated FBT)
+        - In-headset «Arpa» UI, Wrist Watch, Passthrough & Wireframe Room
+        - SnailXR Server (Desktop Hub) & Packaging
+        - OpenVR / OpenXR Runtime & Game Compatibility
+        - Streamers (OBS / Clips / Spout)
+        - Documentation & Localization
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives, references, or mockups (optional)
+      description: Links to related tools, RFCs, sketches, or alternative approaches.
+    validations:
+      required: false

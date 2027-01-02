@@ -18,6 +18,9 @@
   <a href="https://github.com/stwbzy/SnailXR/releases/latest">
     <img src="https://img.shields.io/github/v/release/stwbzy/SnailXR?style=flat-square&label=release&color=0B1418" alt="Latest release">
   </a>
+  <a href="https://github.com/stwbzy/SnailXR/discussions">
+    <img src="https://img.shields.io/github/discussions/stwbzy/SnailXR?style=flat-square&color=0B1418" alt="GitHub Discussions">
+  </a>
   <img src="https://img.shields.io/badge/platform-Linux%20x86__64%20%E2%86%92%20Meta%20Quest-0B1418?style=flat-square" alt="Linux x86_64 to Meta Quest">
   <a href="LICENSE-MIT">
     <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-0B1418?style=flat-square" alt="License: MIT or Apache-2.0">
@@ -32,6 +35,8 @@
 
 <p align="center">
   <a href="https://stwbzy.github.io/SnailXR/">Website</a> ·
+  <a href="https://stwbzy.github.io/SnailXR/#demo">Demo</a> ·
+  <a href="https://github.com/stwbzy/SnailXR/discussions">Discussions</a> ·
   <a href="#why-snailxr-on-linux">Why SnailXR</a> ·
   <a href="#install-in-minutes">Install</a> ·
   <a href="#security--transport-encryption">Security</a> ·
@@ -40,6 +45,12 @@
   <a href="#workspace-packages">Packages</a> ·
   <a href="#build-from-source">Build</a> ·
   <a href="#architecture--documentation">Docs</a>
+</p>
+
+<p align="center">
+  <a href="https://stwbzy.github.io/SnailXR/#demo">
+    <img src="docs/brand/demo.jpg" alt="Watch the one-minute SnailXR demo: the wrist watch and control center open over VRChat" width="820">
+  </a>
 </p>
 
 ---
@@ -144,7 +155,7 @@ On the Linux host, local admin IPC sockets (`control.sock`, `capture.sock`, `ser
 
 ## Status & compatibility
 
-SnailXR is tested end-to-end by the author on a reference Intel Arc setup and additionally verified by the community on NVIDIA NVENC + Meta Quest 2. Hybrid/multi-GPU Linux laptops automatically prefer the discrete GPU (overridable with `SNAILXR_GPU_INDEX` / `SNAILXR_GPU_VENDOR`). Other GPUs, headsets, and Linux compositors are implemented in the codebase and welcome community feedback (please include `snailxr-doctor` output when reporting issues).
+SnailXR is tested end-to-end by the author on a reference Intel Arc setup and additionally verified by the community on NVIDIA NVENC + Meta Quest 2. Hybrid/multi-GPU Linux laptops automatically prefer the discrete GPU (overridable with `SNAILXR_GPU_INDEX` / `SNAILXR_GPU_VENDOR`). Other GPUs, headsets, and Linux compositors are implemented in the codebase and welcome community feedback — share working setups in [Discussions](https://github.com/stwbzy/SnailXR/discussions/categories/show-and-tell), ask for help in [Q&A](https://github.com/stwbzy/SnailXR/discussions/categories/q-a), and please include `snailxr-doctor` output when reporting issues.
 
 | Component | Author Verified | Community Verified | Experimental (feedback welcome) |
 | --- | --- | --- | --- |

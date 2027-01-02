@@ -1,0 +1,89 @@
+labels:
+  - question
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Need help installing, pairing, tuning, or using **SnailXR**? Ask here!
+        Both **English** and **Español** are welcome.
+
+        - Before posting, check the [Installation Guide (EN)](https://github.com/stwbzy/SnailXR/blob/main/tools/dist/INSTALL.md) · [Guía de instalación (ES)](https://github.com/stwbzy/SnailXR/blob/main/tools/dist/INSTALL.es.md) and [Tracking / FBT docs](https://github.com/stwbzy/SnailXR/blob/main/docs/TRACKING.md).
+        - If you found a reproducible bug or crash, please open an [Issue](https://github.com/stwbzy/SnailXR/issues/new/choose) instead.
+
+  - type: textarea
+    id: question
+    attributes:
+      label: What do you need help with?
+      description: Describe your question or what is happening, including what you already tried.
+      placeholder: e.g., Quest finds my PC over Wi-Fi, but after entering the 4-digit pairing code the stream stays black...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Installation & System Setup (AppImage / tarball / Nix / AUR)
+        - Pairing & Network (Wi-Fi / Firewall / USB-C adb)
+        - Video, Codec & Latency (VA-API / NVENC / SSW / Reflex-2 / HSAA)
+        - Tracking & FBT (Meta / SlimeVR / Standable / Estimated FBT)
+        - Audio, Microphone & Desktop Overlay
+        - In-headset «Arpa» Menu, Passthrough & Controls
+        - Streamers (OBS plugin / Clips / VRChat Spout camera)
+        - Games & Runtimes (OpenVR / OpenXR / Proton / Roblox VR)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: SnailXR version & install method
+      description: Release tag or git commit, and how you installed it (AppImage, tarball, NixOS, AUR, source).
+      placeholder: e.g., v0.4.0 (AppImage + Quest APK)
+    validations:
+      required: false
+
+  - type: input
+    id: environment
+    attributes:
+      label: Linux distro, compositor & GPU
+      description: Include your GPU vendor/model and whether you use Wayland or X11.
+      placeholder: e.g., Arch Linux, Hyprland (Wayland), AMD RX 7800 XT (VA-API)
+    validations:
+      required: false
+
+  - type: dropdown
+    id: headset
+    attributes:
+      label: Headset
+      options:
+        - Meta Quest 3S
+        - Meta Quest 3
+        - Meta Quest 2
+        - Meta Quest Pro
+        - Other OpenXR headset
+    validations:
+      required: false
+
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection type
+      options:
+        - 5 GHz / 6 GHz Wi-Fi
+        - Wired USB-C (adb reverse)
+        - Both / Testing
+        - Not connected yet
+    validations:
+      required: false
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `snailxr-doctor` or relevant logs (optional)
+      description: Running `snailxr-doctor` in a terminal gives the fastest context for hardware, driver, and socket checks.
+      render: shell
+    validations:
+      required: false

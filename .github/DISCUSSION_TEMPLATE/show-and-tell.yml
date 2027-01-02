@@ -1,0 +1,44 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share your **Linux VR setup**, **hardware/distro compatibility report**, tuned presets, clips, or community integrations!
+        Both **English** and **Español** are welcome.
+
+        Hardware reports help us expand the **Community Verified** table in the README.
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What are you sharing?
+      options:
+        - Hardware / Distro Compatibility Report
+        - Setup & Tuning Showcase
+        - Gameplay Clip, Stream, or FBT Demo
+        - Community Tool, Packaging, or Integration
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Share what worked well, any quirks or workarounds, latency/FPS impressions, or screenshots/clips.
+    validations:
+      required: true
+
+  - type: textarea
+    id: setup
+    attributes:
+      label: Hardware & software setup (optional — great for compatibility reports)
+      description: Feel free to fill in what applies.
+      placeholder: |
+        - SnailXR version: v0.4.x
+        - Distro & compositor: e.g., Fedora 42 / KDE Plasma (Wayland)
+        - GPU & encoder: e.g., NVIDIA RTX 4070 (NVENC HEVC) / AMD RX 7800 XT (VA-API AV1)
+        - Headset: e.g., Meta Quest 3
+        - Connection: e.g., 5 GHz Wi-Fi / USB-C
+        - Games tested: e.g., VRChat, Beat Saber, Half-Life: Alyx
+    validations:
+      required: false

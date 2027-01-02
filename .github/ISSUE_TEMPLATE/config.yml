@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "Q&A — Setup help & usage questions"
+    url: https://github.com/stwbzy/SnailXR/discussions/categories/q-a
+    about: Ask for help with installation, pairing, GPUs, FBT, OBS, or tuning (English & Español welcome).
+  - name: "Ideas — Feature requests & suggestions"
+    url: https://github.com/stwbzy/SnailXR/discussions/categories/ideas
+    about: Propose new features, UX improvements, or roadmap ideas in GitHub Discussions.
+  - name: "Show and tell — Hardware compatibility & setups"
+    url: https://github.com/stwbzy/SnailXR/discussions/categories/show-and-tell
+    about: Share working GPU/headset/distro reports, clips, or custom setups.
